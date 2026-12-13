@@ -27,6 +27,7 @@ export type Database = {
           unit_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           allocation_rule_id: string
           coefficient?: number | null
@@ -91,6 +92,7 @@ export type Database = {
           share_key: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           apply_only_to_occupied_units?: boolean
           created_at?: string
@@ -167,6 +169,7 @@ export type Database = {
           updated_at: string
           value_date: string | null
         }
+        ComputedFields: never
         Insert: {
           amount_received?: number
           booking_date?: string | null
@@ -277,6 +280,7 @@ export type Database = {
           resolution: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           actual_recoverable?: number
           created_at?: string
@@ -348,6 +352,7 @@ export type Database = {
           unit_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           allocated_amount?: number
           cost_entry_id: string
@@ -441,6 +446,7 @@ export type Database = {
           scope: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           code?: string
           created_at?: string
@@ -510,6 +516,7 @@ export type Database = {
           updated_at: string
           vendor_name: string
         }
+        ComputedFields: never
         Insert: {
           allocation_rule_id?: string | null
           amortization_end_date?: string | null
@@ -635,6 +642,7 @@ export type Database = {
           type: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           expected_amount?: number
@@ -698,6 +706,7 @@ export type Database = {
           portfolio_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           amendment_id: string
           change_type?: string
@@ -758,6 +767,7 @@ export type Database = {
           title: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           amendment_number?: number
           created_at?: string
@@ -825,6 +835,7 @@ export type Database = {
           portfolio_id: string
           storage_path: string
         }
+        ComputedFields: never
         Insert: {
           attempts?: number
           created_at?: string
@@ -856,6 +867,7 @@ export type Database = {
           slug: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -901,6 +913,7 @@ export type Database = {
           updated_at: string
           uploaded_by: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           document_date: string
@@ -967,6 +980,7 @@ export type Database = {
           reason: string | null
           to_stage: string
         }
+        ComputedFields: never
         Insert: {
           changed_at?: string
           changed_by?: string | null
@@ -1023,6 +1037,7 @@ export type Database = {
           unit_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           charges_share?: number | null
           created_at?: string
@@ -1105,19 +1120,19 @@ export type Database = {
           intended_move_out_date: string | null
           key_handover_count: number
           key_return_count: number
-          keys: Json
+          keys: NonNullable<Json>
           lease_reference: string
           legacy_id: string | null
           lifecycle_stage: string
           monthly_charges: number
           monthly_rent: number
           move_in_actual_date: string | null
-          move_in_checklist: Json
+          move_in_checklist: NonNullable<Json>
           move_in_meter_reading: string | null
           move_in_scheduled_date: string | null
           move_in_water_meter_reading: string | null
           move_out_actual_date: string | null
-          move_out_checklist: Json
+          move_out_checklist: NonNullable<Json>
           move_out_meter_reading: string | null
           move_out_notes: string
           move_out_scheduled_date: string | null
@@ -1126,7 +1141,7 @@ export type Database = {
           notice_date: string | null
           notice_given: boolean
           notice_period_text: string
-          payer_accounts: Json
+          payer_accounts: NonNullable<Json>
           portfolio_id: string
           pre_notice_end_date: string | null
           pricing_mode: string | null
@@ -1136,10 +1151,11 @@ export type Database = {
           return_status: string | null
           signed_date: string | null
           start_date: string
-          tenant_ids: Json
+          tenant_ids: NonNullable<Json>
           termination_reason: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           advance_allocation_duration_months?: number | null
           advance_allocation_method?: string | null
@@ -1169,19 +1185,19 @@ export type Database = {
           intended_move_out_date?: string | null
           key_handover_count?: number
           key_return_count?: number
-          keys?: Json
+          keys?: NonNullable<Json>
           lease_reference?: string
           legacy_id?: string | null
           lifecycle_stage?: string
           monthly_charges?: number
           monthly_rent?: number
           move_in_actual_date?: string | null
-          move_in_checklist?: Json
+          move_in_checklist?: NonNullable<Json>
           move_in_meter_reading?: string | null
           move_in_scheduled_date?: string | null
           move_in_water_meter_reading?: string | null
           move_out_actual_date?: string | null
-          move_out_checklist?: Json
+          move_out_checklist?: NonNullable<Json>
           move_out_meter_reading?: string | null
           move_out_notes?: string
           move_out_scheduled_date?: string | null
@@ -1190,7 +1206,7 @@ export type Database = {
           notice_date?: string | null
           notice_given?: boolean
           notice_period_text?: string
-          payer_accounts?: Json
+          payer_accounts?: NonNullable<Json>
           portfolio_id: string
           pre_notice_end_date?: string | null
           pricing_mode?: string | null
@@ -1200,7 +1216,7 @@ export type Database = {
           return_status?: string | null
           signed_date?: string | null
           start_date: string
-          tenant_ids?: Json
+          tenant_ids?: NonNullable<Json>
           termination_reason?: string | null
           updated_at?: string
         }
@@ -1233,19 +1249,19 @@ export type Database = {
           intended_move_out_date?: string | null
           key_handover_count?: number
           key_return_count?: number
-          keys?: Json
+          keys?: NonNullable<Json>
           lease_reference?: string
           legacy_id?: string | null
           lifecycle_stage?: string
           monthly_charges?: number
           monthly_rent?: number
           move_in_actual_date?: string | null
-          move_in_checklist?: Json
+          move_in_checklist?: NonNullable<Json>
           move_in_meter_reading?: string | null
           move_in_scheduled_date?: string | null
           move_in_water_meter_reading?: string | null
           move_out_actual_date?: string | null
-          move_out_checklist?: Json
+          move_out_checklist?: NonNullable<Json>
           move_out_meter_reading?: string | null
           move_out_notes?: string
           move_out_scheduled_date?: string | null
@@ -1254,7 +1270,7 @@ export type Database = {
           notice_date?: string | null
           notice_given?: boolean
           notice_period_text?: string
-          payer_accounts?: Json
+          payer_accounts?: NonNullable<Json>
           portfolio_id?: string
           pre_notice_end_date?: string | null
           pricing_mode?: string | null
@@ -1264,7 +1280,7 @@ export type Database = {
           return_status?: string | null
           signed_date?: string | null
           start_date?: string
-          tenant_ids?: Json
+          tenant_ids?: NonNullable<Json>
           termination_reason?: string | null
           updated_at?: string
         }
@@ -1314,6 +1330,7 @@ export type Database = {
           unit_id: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           assigned_vendor_id?: string | null
           category?: string
@@ -1406,6 +1423,7 @@ export type Database = {
           role: Database["public"]["Enums"]["portfolio_role"]
           token: string
         }
+        ComputedFields: never
         Insert: {
           accepted_at?: string | null
           created_at?: string
@@ -1446,6 +1464,7 @@ export type Database = {
           role: Database["public"]["Enums"]["portfolio_role"]
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           joined_at?: string
@@ -1483,6 +1502,7 @@ export type Database = {
           slug: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           created_by?: string | null
@@ -1521,6 +1541,7 @@ export type Database = {
           phone: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           avatar_url?: string | null
           created_at?: string
@@ -1572,6 +1593,7 @@ export type Database = {
           time_zone: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           address1?: string
           address2?: string
@@ -1643,6 +1665,7 @@ export type Database = {
           property_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1692,6 +1715,7 @@ export type Database = {
           type: Database["public"]["Enums"]["property_owner_type"]
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           id?: string
@@ -1732,6 +1756,7 @@ export type Database = {
           receivable_item_id: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           allocated_amount?: number
           allocation_date: string
@@ -1808,6 +1833,7 @@ export type Database = {
           unit_id: string | null
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           allocated_amount?: number
           created_at?: string
@@ -1901,6 +1927,7 @@ export type Database = {
           job_name: string
           last_succeeded_at: string
         }
+        ComputedFields: never
         Insert: {
           job_name: string
           last_succeeded_at: string
@@ -1936,6 +1963,7 @@ export type Database = {
           updated_at: string
           vat_number: string | null
         }
+        ComputedFields: never
         Insert: {
           company_name?: string | null
           contact_first_name?: string | null
@@ -2009,17 +2037,18 @@ export type Database = {
           id: string
           legacy_id: string | null
           millieme_base: number
-          millieme_shares: Json
+          millieme_shares: NonNullable<Json>
           notes: string
           portfolio_id: string
           property_id: string
-          rent_tiers: Json
+          rent_tiers: NonNullable<Json>
           surface_area: number | null
           unit_code: string
           unit_label: string
           unit_type: string
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           available_from?: string | null
           base_charges?: number | null
@@ -2034,11 +2063,11 @@ export type Database = {
           id?: string
           legacy_id?: string | null
           millieme_base?: number
-          millieme_shares?: Json
+          millieme_shares?: NonNullable<Json>
           notes?: string
           portfolio_id: string
           property_id: string
-          rent_tiers?: Json
+          rent_tiers?: NonNullable<Json>
           surface_area?: number | null
           unit_code?: string
           unit_label?: string
@@ -2059,11 +2088,11 @@ export type Database = {
           id?: string
           legacy_id?: string | null
           millieme_base?: number
-          millieme_shares?: Json
+          millieme_shares?: NonNullable<Json>
           notes?: string
           portfolio_id?: string
           property_id?: string
-          rent_tiers?: Json
+          rent_tiers?: NonNullable<Json>
           surface_area?: number | null
           unit_code?: string
           unit_label?: string
@@ -2103,6 +2132,7 @@ export type Database = {
           updated_at: string
           vendor_name: string
         }
+        ComputedFields: never
         Insert: {
           address?: string
           contact_name?: string
