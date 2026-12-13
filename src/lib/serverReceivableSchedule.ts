@@ -7,7 +7,7 @@ import {
   type GenerateResult,
 } from "./leaseReceivables.ts";
 import { getRentFormulaSegmentStart } from "./leaseCycles.ts";
-import { getAmendmentChanges, getEffectiveLeaseTerms, getLeaseAmendments } from "./amendments.ts";
+import { getAmendmentChanges, getLeaseAmendments, leaseForBillingCycle } from "./amendments.ts";
 import { computeLeaseIndexation } from "./leaseIndexation.ts";
 
 type DatabaseRow = Record<string, unknown>;
@@ -106,25 +106,10 @@ export function generateServerScheduleResult(input: ServerScheduleInput): Genera
     assignments,
     units,
     scheduleStartDate: segmentStart,
-    leaseForCycle: cycle => {
-      let cycleLease = lease;
-      if (appliedAmendments.length > 0) {
-        const terms = getEffectiveLeaseTerms(lease.id, cycle.startDate, termState);
-        if (!terms) throw new Error(`Historical lease terms are missing for ${cycle.startDate}.`);
-        cycleLease = {
-          ...lease,
-          monthlyRent: terms.monthlyRent,
-          monthlyCharges: terms.monthlyCharges,
-          primaryTenantId: terms.billingTenantId || terms.primaryTenantId,
-          indexationEnabled: terms.indexationEnabled,
-          indexationFrequency: terms.indexationFrequency,
-          indexationBaseDate: terms.indexationBaseDate,
-          indexationBaseIndex: terms.indexationBaseIndex,
-          indexationCurrentIndex: terms.indexationCurrentIndex,
-          indexationCapPercent: terms.indexationCapPercent,
-          indexationRoundingMode: terms.indexationRoundingMode,
-        };
-      }
+    leaseForCycle: (cycle, dueDate) => {
+      const cycleLease = appliedAmendments.length
+        ? leaseForBillingCycle(lease, cycle.startDate, dueDate, termState)
+        : lease;
       const indexation = computeLeaseIndexation(cycleLease, cycle.startDate);
       if (cycleLease.monthlyRent > 0 &&
           (indexation.reason === "missing-index-values" || indexation.reason === "missing-base-date")) {

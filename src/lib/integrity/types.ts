@@ -11,6 +11,8 @@ export interface IntegrityBlocker {
   code: string;
   message: string;
   entityType?: string;
+  unitId?: string;
+  field?: string;
   count?: number;
 }
 

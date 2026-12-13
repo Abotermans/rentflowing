@@ -1115,6 +1115,9 @@ function getPricingMode(lease) {
 function isAllInclusive(lease) {
   return getPricingMode(lease) === "all-inclusive";
 }
+function hasContractualCharges(lease) {
+  return getPricingMode(lease) !== "all-inclusive";
+}
 
 // src/lib/formatters.ts
 function formatDate(dateStr, locale = "fr-FR") {
@@ -1321,7 +1324,7 @@ function generateLeaseReceivables(lease, opts) {
     }
     const periodMonth = cycle.startDate.slice(0, 7);
     const cycleSuffix = isAdvance ? ` (cycle ${cycle.index}, ${cycle.months} mo)` : "";
-    const cycleLease = opts.leaseForCycle?.(cycle) ?? lease;
+    const cycleLease = opts.leaseForCycle?.(cycle, dueDate) ?? lease;
     if (!cycleLease.primaryTenantId) {
       unassignedCycleStarts.push(cycle.startDate);
       continue;
@@ -1553,6 +1556,14 @@ function validateAmendment(amendment, changes, s, businessDate) {
       severity: "medium"
     });
   }
+  if (amendment.effectiveDate && s.amendments.some(
+    (other) => other.id !== amendment.id && other.leaseId === lease.id && other.status === "active" && other.effectiveDate > amendment.effectiveDate
+  )) {
+    blockers.push({
+      code: "AMD_BEFORE_ACTIVE",
+      message: "The effective date cannot precede the amendment currently in force."
+    });
+  }
   if (amendment.effectiveDate && amendment.signedDate && amendment.signedDate > amendment.effectiveDate) {
     blockers.push({
       code: "AMD_SIGNED_AFTER_EFFECTIVE",
@@ -1563,6 +1574,36 @@ function validateAmendment(amendment, changes, s, businessDate) {
   const currentAssignments = s.leaseUnitAssignments.filter(
     (a) => a.leaseId === amendment.leaseId && assignmentIsActiveOn(a, eff)
   );
+  function checkFutureReservations(unitId, end) {
+    const code = s.units.find((unit) => unit.id === unitId)?.unitCode ?? unitId;
+    for (const row of s.leaseUnitAssignments) {
+      if (row.leaseId !== amendment.leaseId || row.unitId !== unitId || row.startDate <= eff) continue;
+      if (rangesOverlap(eff, end, row.startDate, row.endDate)) {
+        blockers.push({
+          code: "AMD_UNIT_FUTURE_OVERLAP",
+          unitId,
+          message: `Unit ${code} is already assigned to this lease during ${formatOverlapRange(row.startDate, row.endDate)}.`
+        });
+      }
+    }
+    for (const other of s.amendments) {
+      if (other.id === amendment.id || other.status !== "scheduled") continue;
+      const owner = s.leases.find((candidate) => candidate.id === other.leaseId);
+      if (!owner || owner.lifecycleStage === "terminated" || owner.lifecycleStage === "ended") continue;
+      for (const change of s.amendmentChanges ?? []) {
+        if (change.amendmentId !== other.id || change.metadata?.unitId !== unitId) continue;
+        const adding = change.fieldName === "unitAssignments" && change.changeType === "add";
+        if (!adding && (change.fieldName !== "unitEndDate" || other.leaseId === amendment.leaseId)) continue;
+        const otherEnd = adding ? change.metadata.endDate || owner.endDate || null : String(change.newValue ?? "") || null;
+        if (!rangesOverlap(eff, end, other.effectiveDate, otherEnd)) continue;
+        blockers.push({
+          code: "AMD_UNIT_SCHEDULED_OVERLAP",
+          unitId,
+          message: `Unit ${code} conflicts with scheduled amendment #${other.amendmentNumber} on lease ${owner.leaseReference} during ${formatOverlapRange(other.effectiveDate, otherEnd)}.`
+        });
+      }
+    }
+  }
   let sim = currentAssignments.map((a) => ({
     unitId: a.unitId,
     rentShare: a.rentShare ?? 0,
@@ -1577,18 +1618,26 @@ function validateAmendment(amendment, changes, s, businessDate) {
       continue;
     }
     if (targetsUnit && c.fieldName !== "unitAssignments" && !sim.some((unit) => unit.unitId === unitId)) {
-      blockers.push({ code: "AMD_UNIT_NOT_ASSIGNED", message: "Unit to change is not assigned to this lease on the effective date" });
+      blockers.push({ code: "AMD_UNIT_NOT_ASSIGNED", unitId, message: "Unit to change is not assigned to this lease on the effective date" });
       continue;
     }
     if ((c.fieldName === "unitRentShare" || c.fieldName === "unitChargesShare") && !validAmount(c.newValue)) {
-      blockers.push({ code: "AMD_INVALID_UNIT_AMOUNT", message: "Unit rent and charges must be non-negative amounts" });
+      blockers.push({ code: "AMD_INVALID_UNIT_AMOUNT", unitId, message: "Unit rent and charges must be non-negative amounts" });
       continue;
+    }
+    if (isAllInclusive(lease)) {
+      const charges = c.fieldName === "unitAssignments" && c.changeType === "add" ? c.newValue?.chargesShare : c.fieldName === "unitChargesShare" || c.fieldName === "baseMonthlyChargesTotal" ? c.newValue : null;
+      if (Number(charges) > 0) {
+        blockers.push({ code: "AMD_BUNDLED_CHARGES", unitId, message: "All-inclusive rent cannot include separate contractual charges." });
+        continue;
+      }
     }
     if (c.fieldName === "unitAssignments" && c.changeType === "add" && c.metadata?.unitId) {
       const amounts = c.newValue;
       if (!amounts || typeof amounts !== "object" || Array.isArray(amounts) || !validAmount(amounts.rentShare) || !validAmount(amounts.chargesShare)) {
         blockers.push({
           code: "AMD_INVALID_UNIT_AMOUNT",
+          unitId,
           message: "Added unit needs finite, non-negative rent and charges amounts"
         });
         continue;
@@ -1596,6 +1645,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
       if (c.metadata.endDate && !isISOCalendarDate(c.metadata.endDate)) {
         blockers.push({
           code: "AMD_INVALID_UNIT_END_DATE",
+          unitId,
           message: "Added unit end date must be a valid calendar date"
         });
         continue;
@@ -1603,21 +1653,24 @@ function validateAmendment(amendment, changes, s, businessDate) {
       if (c.metadata.endDate && c.metadata.endDate < eff) {
         blockers.push({
           code: "AMD_UNIT_END_BEFORE_EFFECTIVE",
+          unitId,
           message: "Added unit end date must be on or after the amendment effective date"
         });
         continue;
       }
       const unit = s.units.find((u) => u.id === c.metadata.unitId);
       if (!unit) {
-        blockers.push({ code: "AMD_UNIT_MISSING", message: "Unit to add no longer exists" });
+        blockers.push({ code: "AMD_UNIT_MISSING", unitId, message: "Unit to add no longer exists" });
         continue;
       }
       if (unit.propertyId !== lease.propertyId) {
         blockers.push({
           code: "AMD_UNIT_PROPERTY_MISMATCH",
+          unitId,
           message: `Unit ${unit.unitCode} belongs to a different property`
         });
       }
+      checkFutureReservations(unit.id, c.metadata.endDate || lease.endDate || null);
       const addHits = findOverlappingLeases(lease.id, [{
         unitId: unit.id,
         startDate: eff,
@@ -1632,6 +1685,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
         const ref = otherLease?.leaseReference ?? hit.otherLeaseId.slice(0, 8);
         blockers.push({
           code: "AMD_UNIT_OVERLAP",
+          unitId: hit.unitId,
           message: formatOverlapConflictMessage(hit, {
             unitLabel: unit.unitCode,
             leaseRef: ref
@@ -1641,6 +1695,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
       if (sim.find((x) => x.unitId === unit.id)) {
         blockers.push({
           code: "AMD_UNIT_DUPLICATE",
+          unitId,
           message: `Unit ${unit.unitCode} is already on this lease`
         });
       } else {
@@ -1652,12 +1707,12 @@ function validateAmendment(amendment, changes, s, businessDate) {
       }
     } else if (c.fieldName === "unitAssignments" && c.changeType === "remove" && c.metadata?.unitId) {
       if (!sim.some((unit) => unit.unitId === unitId)) {
-        blockers.push({ code: "AMD_UNIT_NOT_ASSIGNED", message: "Unit to remove is not assigned to this lease on the effective date" });
+        blockers.push({ code: "AMD_UNIT_NOT_ASSIGNED", unitId, message: "Unit to remove is not assigned to this lease on the effective date" });
         continue;
       }
       sim = sim.filter((x) => x.unitId !== c.metadata.unitId);
     } else if (c.fieldName === "unitAssignments") {
-      blockers.push({ code: "AMD_UNIT_CHANGE_INVALID", message: "Unit assignment change must add or remove a unit" });
+      blockers.push({ code: "AMD_UNIT_CHANGE_INVALID", unitId, message: "Unit assignment change must add or remove a unit" });
     } else if (c.fieldName === "unitRentShare" && c.metadata?.unitId) {
       sim = sim.map((x) => x.unitId === c.metadata.unitId ? { ...x, rentShare: Number(c.newValue) || 0 } : x);
     } else if (c.fieldName === "unitChargesShare" && c.metadata?.unitId) {
@@ -1673,13 +1728,13 @@ function validateAmendment(amendment, changes, s, businessDate) {
         blockers.push({ code: "AMD_INVALID_INDEXATION", message: "Indexation settings are incomplete" });
       } else if (v.indexationEnabled) {
         if (v.indexationBaseIndex != null && (!validAmount(v.indexationBaseIndex) || Number(v.indexationBaseIndex) === 0)) {
-          blockers.push({ code: "AMD_INVALID_INDEXATION", message: "Indexation base index must be greater than 0" });
+          blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationBaseIndex", message: "Indexation base index must be greater than 0" });
         }
         if (v.indexationCurrentIndex != null && (!validAmount(v.indexationCurrentIndex) || Number(v.indexationCurrentIndex) === 0)) {
-          blockers.push({ code: "AMD_INVALID_INDEXATION", message: "Indexation current index must be greater than 0" });
+          blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationCurrentIndex", message: "Indexation current index must be greater than 0" });
         }
         if (v.indexationCapPercent != null && !validAmount(v.indexationCapPercent)) {
-          blockers.push({ code: "AMD_INVALID_INDEXATION", message: "Indexation cap cannot be negative" });
+          blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationCapPercent", message: "Indexation cap cannot be negative" });
         }
       }
     } else if (c.fieldName === "baseMonthlyRentTotal") {
@@ -1728,6 +1783,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
           const ref = otherLease?.leaseReference ?? hit.otherLeaseId.slice(0, 8);
           blockers.push({
             code: "AMD_END_OVERLAP",
+            unitId: hit.unitId,
             message: formatOverlapConflictMessage(hit, {
               unitLabel: unit?.unitCode ?? hit.unitId,
               leaseRef: ref
@@ -1738,18 +1794,20 @@ function validateAmendment(amendment, changes, s, businessDate) {
     } else if (c.fieldName === "unitEndDate" && c.metadata?.unitId) {
       const nv = String(c.newValue ?? "");
       if (nv && !isISOCalendarDate(nv)) {
-        blockers.push({ code: "AMD_INVALID_UNIT_END_DATE", message: "Unit end date must be a valid calendar date" });
+        blockers.push({ code: "AMD_INVALID_UNIT_END_DATE", unitId, message: "Unit end date must be a valid calendar date" });
         continue;
       }
       if (nv && nv < lease.startDate) {
         blockers.push({
           code: "AMD_UNIT_END_BEFORE_START",
+          unitId,
           message: "Unit end date cannot be before the lease start date"
         });
       }
       if (nv && amendment.effectiveDate && nv < amendment.effectiveDate) {
         blockers.push({
           code: "AMD_UNIT_END_BEFORE_EFFECTIVE",
+          unitId,
           message: "Unit end date must be on or after the amendment effective date"
         });
       }
@@ -1758,6 +1816,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
           (x) => x.leaseId === lease.id && x.unitId === c.metadata.unitId && assignmentIsActiveOn(x, eff)
         );
         if (a) {
+          checkFutureReservations(a.unitId, nv);
           const endHits = findOverlappingLeases(lease.id, [{
             unitId: a.unitId,
             startDate: a.startDate,
@@ -1773,6 +1832,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
             const ref = otherLease?.leaseReference ?? hit.otherLeaseId.slice(0, 8);
             blockers.push({
               code: "AMD_UNIT_END_OVERLAP",
+              unitId: hit.unitId,
               message: formatOverlapConflictMessage(hit, {
                 unitLabel: unit?.unitCode ?? hit.unitId,
                 leaseRef: ref
@@ -2060,11 +2120,37 @@ function getEffectiveLeaseTerms(leaseId, date, s) {
       }
     }
     if (ends.size > 0) terms.endDate = latestUnitEnd(ends.values());
+  } else if (lastEndChange === "unit" && !lease.endDate && s.leaseUnitAssignments.some(
+    (row) => row.leaseId === leaseId && row.startDate <= date && !row.endDate
+  )) {
+    terms.endDate = "";
   } else if (lastEndChange === "unit" && datedAssignments.length > 0) {
     const max = datedAssignments.reduce((m, a) => a.endDate > m ? a.endDate : m, datedAssignments[0].endDate);
     terms.endDate = max;
   }
+  if (!hasContractualCharges(lease)) terms.monthlyCharges = 0;
   return terms;
+}
+function leaseForBillingCycle(lease, startDate, dueDate, state) {
+  const terms = getEffectiveLeaseTerms(lease.id, startDate, state);
+  if (!terms) throw new Error(`Historical lease terms are missing for ${startDate}.`);
+  const indexation = dueDate > startDate && state.amendments.some(
+    (amendment) => amendment.effectiveDate > startDate && amendment.effectiveDate <= dueDate
+  ) ? getEffectiveLeaseTerms(lease.id, dueDate, state) : terms;
+  if (!indexation) throw new Error(`Historical indexation terms are missing for ${dueDate}.`);
+  return {
+    ...lease,
+    monthlyRent: terms.monthlyRent,
+    monthlyCharges: terms.monthlyCharges,
+    primaryTenantId: terms.billingTenantId || terms.primaryTenantId,
+    indexationEnabled: indexation.indexationEnabled,
+    indexationFrequency: indexation.indexationFrequency,
+    indexationBaseDate: indexation.indexationBaseDate,
+    indexationBaseIndex: indexation.indexationBaseIndex,
+    indexationCurrentIndex: indexation.indexationCurrentIndex,
+    indexationCapPercent: indexation.indexationCapPercent,
+    indexationRoundingMode: indexation.indexationRoundingMode
+  };
 }
 
 // src/lib/serverReceivableSchedule.ts
@@ -2141,25 +2227,8 @@ function generateServerScheduleResult(input) {
     assignments,
     units,
     scheduleStartDate: segmentStart,
-    leaseForCycle: (cycle) => {
-      let cycleLease = lease;
-      if (appliedAmendments.length > 0) {
-        const terms = getEffectiveLeaseTerms(lease.id, cycle.startDate, termState);
-        if (!terms) throw new Error(`Historical lease terms are missing for ${cycle.startDate}.`);
-        cycleLease = {
-          ...lease,
-          monthlyRent: terms.monthlyRent,
-          monthlyCharges: terms.monthlyCharges,
-          primaryTenantId: terms.billingTenantId || terms.primaryTenantId,
-          indexationEnabled: terms.indexationEnabled,
-          indexationFrequency: terms.indexationFrequency,
-          indexationBaseDate: terms.indexationBaseDate,
-          indexationBaseIndex: terms.indexationBaseIndex,
-          indexationCurrentIndex: terms.indexationCurrentIndex,
-          indexationCapPercent: terms.indexationCapPercent,
-          indexationRoundingMode: terms.indexationRoundingMode
-        };
-      }
+    leaseForCycle: (cycle, dueDate) => {
+      const cycleLease = appliedAmendments.length ? leaseForBillingCycle(lease, cycle.startDate, dueDate, termState) : lease;
       const indexation = computeLeaseIndexation(cycleLease, cycle.startDate);
       if (cycleLease.monthlyRent > 0 && (indexation.reason === "missing-index-values" || indexation.reason === "missing-base-date")) {
         throw new Error(`Indexation cannot be calculated for lease ${lease.id} on ${cycle.startDate}: ${indexation.reason}.`);
@@ -2321,6 +2390,9 @@ function planAmendmentActivation(id, state, options) {
   const workingChanges = pending ? [...state.amendmentChanges.filter((c) => c.amendmentId !== id), ...pending.changes] : state.amendmentChanges;
   const am = workingAmendments.find((a) => a.id === id);
   if (!am) return { ok: false, reason: "Amendment not found" };
+  if (am.status !== "draft" && am.status !== "scheduled") {
+    return { ok: false, reason: "Only a draft or scheduled amendment can be activated" };
+  }
   if (am.effectiveDate && am.effectiveDate > businessDate) {
     return { ok: false, reason: "Effective date is in the future \u2014 schedule instead" };
   }
@@ -2407,16 +2479,20 @@ function planAmendmentActivation(id, state, options) {
   });
   const lease = state.leases.find((l) => l.id === am.leaseId);
   if (!lease) return { ok: false, reason: "Lease not found" };
-  const terms = getEffectiveLeaseTerms(am.leaseId, businessDate, {
-    leases: state.leases,
+  const leaseAmendments = nextAmendments.filter((item) => item.leaseId === lease.id);
+  const leaseAmendmentIds = new Set(leaseAmendments.map((item) => item.id));
+  const termState = {
+    leases: [lease],
     units: state.units,
-    leaseUnitAssignments: nextAssignments,
-    amendments: nextAmendments,
-    amendmentChanges: workingChanges
-  });
+    leaseUnitAssignments: nextAssignments.filter((item) => item.leaseId === lease.id),
+    amendments: leaseAmendments,
+    amendmentChanges: workingChanges.filter((item) => leaseAmendmentIds.has(item.amendmentId))
+  };
+  const terms = getEffectiveLeaseTerms(am.leaseId, businessDate, termState);
   if (!terms) return { ok: false, reason: "Effective lease terms could not be calculated" };
-  const activeEnds = nextAssignments.filter((a) => a.leaseId === am.leaseId && assignmentIsActiveOn(a, eff) && !!a.endDate).map((a) => a.endDate);
-  const derivedEnd = activeEnds.length > 0 ? activeEnds.reduce((max, date) => date > max ? date : max, activeEnds[0]) : terms.endDate;
+  const effectiveAssignments = termState.leaseUnitAssignments.filter((item) => assignmentIsActiveOn(item, eff));
+  const activeEnds = effectiveAssignments.map((item) => item.endDate || lease.endDate);
+  const derivedEnd = activeEnds.length === 0 ? terms.endDate : activeEnds.some((end) => !end) ? "" : activeEnds.reduce((max, date) => date > max ? date : max);
   const tenantIds = [...new Set((changes.some((change) => change.fieldName === "tenantIds") ? terms.tenantIds : [terms.primaryTenantId, ...terms.coTenantIds]).filter(Boolean))];
   const billingTenantId = tenantIds.includes(terms.billingTenantId) ? terms.billingTenantId : tenantIds[0] ?? "";
   const patched = {
@@ -2450,18 +2526,20 @@ function planAmendmentActivation(id, state, options) {
     updatedAt: ts
   };
   const property = state.properties.find((p) => p.id === patched.propertyId);
+  const segmentStart = getRentFormulaSegmentStart(patched, businessDate, nextAmendments, workingChanges);
   const regeneratedResult = generateLeaseReceivables(patched, {
     currencyCode: property?.currencyCode ?? "EUR",
     genId,
-    today: ts,
+    today: businessDate,
     leadDays: receivableLeadDays,
-    assignments: nextAssignments.filter((a) => a.leaseId === patched.id),
+    assignments: termState.leaseUnitAssignments,
     units: state.units,
-    scheduleStartDate: nextRentFormula ? eff : void 0,
+    scheduleStartDate: segmentStart,
+    leaseForCycle: (cycle, dueDate) => leaseForBillingCycle(patched, cycle.startDate, dueDate, termState),
     openEndedThroughDate: patched.endDate ? void 0 : getOpenEndedReceivableThroughDate(
-      ts,
+      businessDate,
       patched.rentFormula,
-      nextRentFormula ? eff : patched.startDate,
+      segmentStart,
       receivableLeadDays,
       patched.dueDayOfMonth
     )

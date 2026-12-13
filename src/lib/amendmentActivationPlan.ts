@@ -3,13 +3,14 @@ import type { LeaseAmendment, LeaseAmendmentChange } from "../types/amendments.t
 import type { ReceivableItem } from "../types/receivables.ts";
 import type { IntegrityState } from "./integrity/types.ts";
 import { canActivateAmendment } from "./integrity/amendmentIntegrity.ts";
-import { getAmendmentChanges, getEffectiveLeaseTerms } from "./amendments.ts";
+import { getAmendmentChanges, getEffectiveLeaseTerms, leaseForBillingCycle } from "./amendments.ts";
 import { applyAssignmentShareChange, assignmentIsActiveOn } from "./leaseAssignments.ts";
 import {
   generateLeaseReceivables,
   getOpenEndedReceivableThroughDate,
   reconcileActivatedAmendmentReceivables,
 } from "./leaseReceivables.ts";
+import { getRentFormulaSegmentStart } from "./leaseCycles.ts";
 import { deriveTenantStatusFromLeases } from "./tenantStatus.ts";
 
 export interface AmendmentActivationPlan {
@@ -50,6 +51,9 @@ export function planAmendmentActivation(
     : state.amendmentChanges;
   const am = workingAmendments.find(a => a.id === id);
   if (!am) return { ok: false, reason: "Amendment not found" };
+  if (am.status !== "draft" && am.status !== "scheduled") {
+    return { ok: false, reason: "Only a draft or scheduled amendment can be activated" };
+  }
   if (am.effectiveDate && am.effectiveDate > businessDate) {
     return { ok: false, reason: "Effective date is in the future — schedule instead" };
   }
@@ -139,17 +143,19 @@ export function planAmendmentActivation(
 
   const lease = state.leases.find(l => l.id === am.leaseId);
   if (!lease) return { ok: false, reason: "Lease not found" };
-  const terms = getEffectiveLeaseTerms(am.leaseId, businessDate, {
-    leases: state.leases, units: state.units, leaseUnitAssignments: nextAssignments,
-    amendments: nextAmendments, amendmentChanges: workingChanges,
-  });
+  const leaseAmendments = nextAmendments.filter(item => item.leaseId === lease.id);
+  const leaseAmendmentIds = new Set(leaseAmendments.map(item => item.id));
+  const termState = {
+    leases: [lease], units: state.units,
+    leaseUnitAssignments: nextAssignments.filter(item => item.leaseId === lease.id),
+    amendments: leaseAmendments, amendmentChanges: workingChanges.filter(item => leaseAmendmentIds.has(item.amendmentId)),
+  };
+  const terms = getEffectiveLeaseTerms(am.leaseId, businessDate, termState);
   if (!terms) return { ok: false, reason: "Effective lease terms could not be calculated" };
-  const activeEnds = nextAssignments
-    .filter(a => a.leaseId === am.leaseId && assignmentIsActiveOn(a, eff) && !!a.endDate)
-    .map(a => a.endDate as string);
-  const derivedEnd = activeEnds.length > 0
-    ? activeEnds.reduce((max, date) => date > max ? date : max, activeEnds[0])
-    : terms.endDate;
+  const effectiveAssignments = termState.leaseUnitAssignments.filter(item => assignmentIsActiveOn(item, eff));
+  const activeEnds = effectiveAssignments.map(item => item.endDate || lease.endDate);
+  const derivedEnd = activeEnds.length === 0 ? terms.endDate
+    : activeEnds.some(end => !end) ? "" : activeEnds.reduce((max, date) => date > max ? date : max);
   const tenantIds = [...new Set((changes.some(change => change.fieldName === "tenantIds")
     ? terms.tenantIds
     : [terms.primaryTenantId, ...terms.coTenantIds]).filter(Boolean))];
@@ -187,14 +193,16 @@ export function planAmendmentActivation(
   };
 
   const property = state.properties.find(p => p.id === patched.propertyId);
+  const segmentStart = getRentFormulaSegmentStart(patched, businessDate, nextAmendments, workingChanges);
   const regeneratedResult = generateLeaseReceivables(patched, {
-    currencyCode: property?.currencyCode ?? "EUR", genId, today: ts,
+    currencyCode: property?.currencyCode ?? "EUR", genId, today: businessDate,
     leadDays: receivableLeadDays,
-    assignments: nextAssignments.filter(a => a.leaseId === patched.id),
+    assignments: termState.leaseUnitAssignments,
     units: state.units,
-    scheduleStartDate: nextRentFormula ? eff : undefined,
+    scheduleStartDate: segmentStart,
+    leaseForCycle: (cycle, dueDate) => leaseForBillingCycle(patched, cycle.startDate, dueDate, termState),
     openEndedThroughDate: patched.endDate ? undefined : getOpenEndedReceivableThroughDate(
-      ts, patched.rentFormula, nextRentFormula ? eff : patched.startDate,
+      businessDate, patched.rentFormula, segmentStart,
       receivableLeadDays, patched.dueDayOfMonth,
     ),
   });

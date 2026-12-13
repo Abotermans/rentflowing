@@ -57,6 +57,27 @@ describe("server receivable schedule adapter", () => {
     expect(items[1]).toMatchObject({ periodMonth: "2026-04", expectedAmount: 600 });
   });
 
+  it("stops indexation at the first due date on or after the amendment without moving the cycle", () => {
+    const amount = (day: number) => generateServerSchedule({
+      ...base,
+      lease: { ...lease, due_day_of_month: day, indexation_enabled: false },
+      businessDate: "2026-10-25",
+      amendments: [{ id: "stop", lease_id: lease.id, status: "active", effective_date: "2026-10-15" }],
+      changes: [{
+        amendment_id: "stop", field_name: "indexationSettings",
+        old_value: { indexationEnabled: true, indexationBaseDate: "2025-01-01",
+          indexationBaseIndex: 100, indexationCurrentIndex: 110,
+          indexationCapPercent: null, indexationRoundingMode: "nearest-cent" },
+        new_value: { indexationEnabled: false, indexationBaseDate: null,
+          indexationBaseIndex: null, indexationCurrentIndex: null,
+          indexationCapPercent: null, indexationRoundingMode: "nearest-cent" },
+      }],
+    }).find(item => item.itemType === "rent" && item.periodMonth === "2026-10");
+    expect(amount(14)?.expectedAmount).toBe(990);
+    expect(amount(15)?.expectedAmount).toBe(900);
+    expect(amount(20)).toMatchObject({ dueDate: "2026-10-20", cycleEndDate: "2026-10-31", expectedAmount: 900 });
+  });
+
   it("uses the indexation terms in force for each historical billing cycle", () => {
     const indexation = (currentIndex: number) => ({
       indexationEnabled: true,

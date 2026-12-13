@@ -19,7 +19,11 @@ const JOB_NAME = "advance-receivables";
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "X-Job-Revision": "amendments-20261213",
+    },
   });
 }
 
@@ -79,11 +83,10 @@ Deno.serve(async (request) => {
     if (!lease) throw new Error(`Lease ${leaseId} no longer exists`);
     const propertyId = String(lease.property_id);
     const propertyLeases = leases.filter(row => row.property_id === propertyId);
-    const amendments = await listAll((afterId, limit) => {
-      const query = admin.from("lease_amendments").select("*").eq("lease_id", leaseId)
-        .order("id").limit(limit);
-      return afterId ? query.gt("id", afterId) : query;
-    });
+    const propertyLeaseIds = propertyLeases.map(row => String(row.id));
+    // Keep this lease's history and pending unit reservations on its neighbours.
+    const amendments = (await listByIds("lease_amendments", "lease_id", propertyLeaseIds))
+      .filter(row => row.lease_id === leaseId || row.status === "scheduled");
     const receivables = await listAll((afterId, limit) => {
       const query = admin.from("receivable_items").select("*").eq("lease_id", leaseId)
         .order("id").limit(limit);
@@ -105,7 +108,7 @@ Deno.serve(async (request) => {
           .eq("portfolio_id", portfolioId).order("id").limit(limit);
         return afterId ? query.gt("id", afterId) : query;
       }),
-      listByIds("lease_unit_assignments", "lease_id", propertyLeases.map(row => String(row.id))),
+      listByIds("lease_unit_assignments", "lease_id", propertyLeaseIds),
       listByIds("lease_amendment_changes", "amendment_id", amendments.map(row => String(row.id))),
       listByIds("receipt_allocations", "receivable_item_id", receivables.map(row => String(row.id))),
     ]);

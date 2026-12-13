@@ -8,6 +8,7 @@ import type {
 import { assignmentIsActiveOn, isMainLeaseUnit } from "./leaseAssignments.ts";
 import type { IntegrityState } from "./integrity/types.ts";
 import { validateAmendment } from "./integrity/amendmentIntegrity.ts";
+import { hasContractualCharges } from "./leasePricing.ts";
 import { localTodayISO } from "./calendarToday.ts";
 
 const today = localTodayISO;
@@ -347,12 +348,41 @@ export function getEffectiveLeaseTerms(
       }
     }
     if (ends.size > 0) terms.endDate = latestUnitEnd(ends.values());
+  } else if (lastEndChange === "unit" && !lease.endDate && s.leaseUnitAssignments.some(
+    row => row.leaseId === leaseId && row.startDate <= date && !row.endDate,
+  )) {
+    terms.endDate = "";
   } else if (lastEndChange === "unit" && datedAssignments.length > 0) {
     const max = datedAssignments.reduce((m, a) => ((a.endDate as string) > m ? (a.endDate as string) : m), datedAssignments[0].endDate as string);
     terms.endDate = max;
   }
 
+  if (!hasContractualCharges(lease)) terms.monthlyCharges = 0;
   return terms;
+}
+
+/** Activation and recurring billing must price each cycle from the same dated terms. */
+export function leaseForBillingCycle(lease: Lease, startDate: string, dueDate: string, state: State): Lease {
+  const terms = getEffectiveLeaseTerms(lease.id, startDate, state);
+  if (!terms) throw new Error(`Historical lease terms are missing for ${startDate}.`);
+  // An indexation change affects outstanding dues, not the cycle's unit, tenant or rent basis.
+  const indexation = dueDate > startDate && state.amendments.some(
+    amendment => amendment.effectiveDate > startDate && amendment.effectiveDate <= dueDate,
+  ) ? getEffectiveLeaseTerms(lease.id, dueDate, state) : terms;
+  if (!indexation) throw new Error(`Historical indexation terms are missing for ${dueDate}.`);
+  return {
+    ...lease,
+    monthlyRent: terms.monthlyRent,
+    monthlyCharges: terms.monthlyCharges,
+    primaryTenantId: terms.billingTenantId || terms.primaryTenantId,
+    indexationEnabled: indexation.indexationEnabled,
+    indexationFrequency: indexation.indexationFrequency,
+    indexationBaseDate: indexation.indexationBaseDate,
+    indexationBaseIndex: indexation.indexationBaseIndex,
+    indexationCurrentIndex: indexation.indexationCurrentIndex,
+    indexationCapPercent: indexation.indexationCapPercent,
+    indexationRoundingMode: indexation.indexationRoundingMode,
+  };
 }
 
 export function getCurrentLeaseTerms(leaseId: string, s: State): EffectiveLeaseTerms | null {

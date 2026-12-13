@@ -29,7 +29,7 @@ export interface OverlapHit {
 }
 
 /** Touching end/start boundaries are allowed; `null` endDate is +infinity. */
-function rangesOverlap(
+export function rangesOverlap(
   aStart: string, aEnd: string | null,
   bStart: string, bEnd: string | null,
 ): boolean {

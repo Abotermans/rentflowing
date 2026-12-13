@@ -75,3 +75,42 @@ describe("amendment unit references", () => {
     }
   });
 });
+
+describe("future unit reservations", () => {
+  const addition = {
+    ...change("unitAssignments", "unit-2", "add"),
+    metadata: { unitId: "unit-2", endDate: "2026-08-01" },
+    newValue: { rentShare: 50, chargesShare: 10 },
+  };
+  const scenario = {
+    ...state, units: [...state.units, { ...state.units[0], id: "unit-2", unitCode: "A2" }],
+  };
+  it("rejects an overlap later on the same lease without blocking touching dates", () => {
+    const check = (startDate: string) => validateAmendment(amendment, [addition], {
+      ...scenario,
+      leaseUnitAssignments: [...state.leaseUnitAssignments, {
+        ...state.leaseUnitAssignments[0], unitId: "unit-2", startDate,
+      }],
+    });
+    expect(check("2026-07-01").blockers).toContainEqual(expect.objectContaining({
+      code: "AMD_UNIT_FUTURE_OVERLAP", unitId: "unit-2",
+    }));
+    expect(check("2026-08-01").allowed).toBe(true);
+  });
+
+  it("blocks only overlapping scheduled reservations, not drafts or self-edits", () => {
+    const check = (status: LeaseAmendment["status"], effectiveDate: string, id = "other") =>
+      validateAmendment(amendment, [addition], {
+        ...scenario,
+        leases: [...state.leases, { ...state.leases[0], id: "lease-2", leaseReference: "L2" }],
+        amendments: [{ ...amendment, id, leaseId: "lease-2", status, effectiveDate, amendmentNumber: 2 }],
+        amendmentChanges: [{ ...addition, amendmentId: id, metadata: { unitId: "unit-2", endDate: "2026-11-30" } }],
+      });
+    expect(check("scheduled", "2026-07-01").blockers).toContainEqual(expect.objectContaining({
+      code: "AMD_UNIT_SCHEDULED_OVERLAP", unitId: "unit-2", message: expect.stringContaining("L2"),
+    }));
+    expect(check("draft", "2026-07-01").allowed).toBe(true);
+    expect(check("scheduled", "2026-08-01").allowed).toBe(true);
+    expect(check("scheduled", "2026-07-01", amendment.id).allowed).toBe(true);
+  });
+});

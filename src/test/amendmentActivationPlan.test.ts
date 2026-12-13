@@ -262,6 +262,91 @@ describe("scheduled amendment activation plan", () => {
     expect(result.plan.freshReceivables.every(item => item.itemType !== "charges")).toBe(true);
   });
 
+  it.each(["separated", "flat-charges", "all-inclusive"] as const)(
+    "bills only cycles covered by an added unit (%s)", pricingMode => {
+      const inclusive = pricingMode === "all-inclusive";
+      const parking = { ...unit, id: "parking", unitType: "parking", unitCode: "P01", baseCharges: 75 } as Unit;
+      const change = {
+        id: "add", amendmentId: amendment.id, fieldName: "unitAssignments", changeType: "add",
+        metadata: { unitId: parking.id, endDate: "2026-05-31" },
+        newValue: { rentShare: 50, chargesShare: inclusive ? 0 : 75 },
+      } as LeaseAmendmentChange;
+      let sequence = 0;
+      const result = planAmendmentActivation(amendment.id, {
+        ...state([change]), units: [unit, parking], receivableItems: [],
+        leases: [{ ...lease, pricingMode, monthlyCharges: inclusive ? 0 : 20 }],
+        leaseUnitAssignments: [{ ...assignment, chargesShare: inclusive ? 0 : 20 }],
+      }, {
+        businessDate: "2026-05-01", timestamp: "2026-04-30T22:30:00Z",
+        genId: () => `new-${++sequence}`, receivableLeadDays: 31,
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.plan.lease.monthlyRent).toBe(150);
+      expect(result.plan.lease.monthlyCharges).toBe(inclusive ? 0 : 95);
+      const amounts = (type: string) => result.plan.freshReceivables
+        .filter(row => row.itemType === type).map(row => [row.dueDate, row.expectedAmount]);
+      expect(amounts("rent")).toEqual([["2026-05-01", 150], ["2026-06-01", 100]]);
+      expect(amounts("charges")).toEqual(inclusive ? [] : [["2026-05-01", 95], ["2026-06-01", 20]]);
+    },
+  );
+
+  it("does not end an open lease when a temporary parking assignment ends", () => {
+    const add = {
+      id: "add", amendmentId: amendment.id, fieldName: "unitAssignments", changeType: "add",
+      metadata: { unitId: "parking", endDate: "2026-05-31" },
+      newValue: { rentShare: 50, chargesShare: 10 },
+    } as LeaseAmendmentChange;
+    const source = {
+      ...state([add]), leases: [{ ...lease, endDate: "" }],
+      units: [unit, { ...unit, id: "parking", unitType: "parking" } as Unit],
+      leaseUnitAssignments: [{ ...assignment, endDate: null }], receivableItems: [],
+    };
+    const options = {
+      businessDate: "2026-05-01", timestamp: "2026-05-01",
+      genId: () => "new-1", receivableLeadDays: 31,
+    };
+    const result = planAmendmentActivation(amendment.id, source, options);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.plan.lease.endDate).toBe("");
+    expect(result.plan.freshReceivables).toContainEqual(expect.objectContaining({
+      itemType: "rent", dueDate: "2026-06-01", expectedAmount: 100,
+    }));
+    expect(planAmendmentActivation(amendment.id, {
+      ...source, leases: [{ ...lease, pricingMode: "all-inclusive", monthlyCharges: 0 }],
+    }, options)).toMatchObject({ ok: false, reason: expect.stringContaining("All-inclusive") });
+  });
+
+  it("prevents repeated activation or superseding a later active amendment", () => {
+    const active = { ...amendment, status: "active" as const, id: "later", effectiveDate: "2026-06-01" };
+    const source = { ...state(), amendments: [amendment, active] };
+    const options = { businessDate: "2026-07-01", timestamp: "2026-07-01", genId: () => "new", receivableLeadDays: 0 };
+    expect(planAmendmentActivation(active.id, source, options)).toMatchObject({ ok: false, reason: expect.stringContaining("draft or scheduled") });
+    expect(planAmendmentActivation(amendment.id, source, options)).toMatchObject({ ok: false, reason: expect.stringContaining("cannot precede") });
+  });
+
+  it("preserves the billing anchor of a previous formula when adding a unit", () => {
+    const earlier = { ...amendment, id: "previous", status: "active" as const, effectiveDate: "2026-02-01" };
+    const add = {
+      id: "add", amendmentId: amendment.id, fieldName: "unitAssignments", changeType: "add",
+      metadata: { unitId: "parking", endDate: lease.endDate },
+      newValue: { rentShare: 50, chargesShare: 10 },
+    } as LeaseAmendmentChange;
+    const result = planAmendmentActivation(amendment.id, {
+      ...state([{ ...formulaChange, amendmentId: earlier.id, newValue: 3 }, add]),
+      units: [unit, { ...unit, id: "parking", unitType: "parking" }],
+      leases: [{ ...lease, rentFormula: 3 }], amendments: [earlier, amendment], receivableItems: [],
+    }, {
+      businessDate: "2026-05-01", timestamp: "2026-05-01",
+      genId: () => "new-1", receivableLeadDays: 0,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.plan.freshReceivables.map(item => [item.dueDate, item.expectedAmount]))
+      .toEqual([["2026-05-01", 450], ["2026-05-01", 90]]);
+  });
+
   it("blocks a unit addition when legacy unit prices are missing", () => {
     const change = {
       id: "add-change", amendmentId: amendment.id, fieldName: "unitAssignments",
@@ -376,6 +461,28 @@ describe("scheduled amendment activation plan", () => {
     expect(result.plan.lease.primaryTenantId).toBe("tenant-2");
     expect(result.plan.changedTenants.map(item => [item.item.id, item.item.status]))
       .toEqual([["tenant-2", "active"]]);
+  });
+
+  it("rejects a conflicting scheduled reservation on a neighbouring lease in the server job", () => {
+    const rows = serverRows();
+    const otherLease = { ...rows.leases[0], id: "other", lease_reference: "OTHER" };
+    const otherAmendment = { ...rows.amendments[0], id: "other-amendment", lease_id: "other" };
+    const add = {
+      id: "add", field_name: "unitAssignments", change_type: "add",
+      metadata: { unitId: "parking", endDate: "2026-07-31" },
+      new_value: { rentShare: 100, chargesShare: 10 },
+    };
+    const result = planServerAmendmentActivation(amendment.id, {
+      ...rows,
+      leases: [...rows.leases, otherLease],
+      amendments: [...rows.amendments, otherAmendment],
+      changes: [
+        { ...add, amendment_id: amendment.id },
+        { ...add, id: "other-add", amendment_id: otherAmendment.id },
+      ],
+      units: [...rows.units, { id: "parking", property_id: property.id, unit_code: "P01", unit_type: "parking" }],
+    }, { businessDate: "2026-05-01", portfolioId: "portfolio", receivableLeadDays: 15, genId: () => "new" });
+    expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("OTHER") });
   });
 
   it("hydrates database rows and sends only persisted lease columns to the atomic RPC", () => {

@@ -37,8 +37,8 @@ export interface GenerateOptions {
   openEndedThroughDate?: string;
   /** Optional schedule start override for prospective amendment segments. */
   scheduleStartDate?: string;
-  /** Resolve the lease terms that applied when a historical cycle began. */
-  leaseForCycle?: (cycle: LeaseCycle) => Lease;
+  /** Resolve cycle terms and any indexation amendment effective by the due date. */
+  leaseForCycle?: (cycle: LeaseCycle, dueDate: string) => Lease;
 }
 
 export interface HistoricalPaidReceivableOptions {
@@ -310,7 +310,7 @@ export function generateLeaseReceivables(lease: Lease, opts: GenerateOptions): G
       ? ` (cycle ${cycle.index}, ${cycle.months} mo)`
       : "";
 
-    const cycleLease = opts.leaseForCycle?.(cycle) ?? lease;
+    const cycleLease = opts.leaseForCycle?.(cycle, dueDate) ?? lease;
     if (!cycleLease.primaryTenantId) {
       unassignedCycleStarts.push(cycle.startDate);
       continue;
