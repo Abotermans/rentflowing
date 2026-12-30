@@ -19,11 +19,7 @@ const JOB_NAME = "advance-receivables";
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store",
-      "X-Job-Revision": "amendments-20261213",
-    },
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 }
 
@@ -124,7 +120,14 @@ Deno.serve(async (request) => {
     });
     const propertyById = new Map(properties.map(row => [String(row.id), row]));
     const zones = [...new Set(properties.map(row => String(row.time_zone || DEFAULT_BUSINESS_TIME_ZONE)))];
-    const dateByZone = new Map(zones.map(zone => [zone, calendarDateISO(businessInstant, zone)]));
+    const dateByZone = new Map<string, string>();
+    for (const zone of zones) {
+      try {
+        dateByZone.set(zone, calendarDateISO(businessInstant, zone));
+      } catch (error) {
+        console.error("Invalid property time zone", zone, error);
+      }
+    }
     const maxDate = [...dateByZone.values()].sort().at(-1) ?? calendarDateISO(businessInstant, DEFAULT_BUSINESS_TIME_ZONE);
     if (!isValidBusinessDate(maxDate)) throw new Error("Invalid property business date");
     const dateForProperty = (property: DatabaseRow): string => {
@@ -163,21 +166,9 @@ Deno.serve(async (request) => {
       },
     }, maxDate);
 
-    if (amendments.incompleteAmendmentIds.length > 0) {
-      console.error("Scheduled amendments incomplete; skipping lifecycle and receivable generation", amendments.incompleteAmendmentIds);
-      return json(409, { businessInstant: businessInstant.toISOString(), amendments });
-    }
-
     const lifecycle: DatabaseRow[] = [];
-    for (const zone of zones) {
-      const transition = await admin.rpc("advance_due_lease_lifecycle_for_zone", {
-        p_business_date: dateByZone.get(zone), p_time_zone: zone,
-      });
-      if (transition.error) throw new Error(transition.error.message);
-      lifecycle.push({ timeZone: zone, businessDate: dateByZone.get(zone), result: transition.data });
-    }
-
     const result = await runDueReceivableJob({
+      blockedLeaseIds: amendments.blockedLeaseIds,
       listPortfolios: async (afterId, limit) => {
         const query = admin.from("portfolios").select("id,receivable_lead_days")
           .order("id").limit(limit);
@@ -202,26 +193,27 @@ Deno.serve(async (request) => {
           .order("id").limit(limit);
         return afterId ? query.gt("id", afterId) : query;
       }),
-      listChanges: async (ids) => listAll((afterId, limit) => {
-        const query = admin.from("lease_amendment_changes")
-          .select("*").in("amendment_id", ids).order("id").limit(limit);
-        return afterId ? query.gt("id", afterId) : query;
-      }),
-      insert: async (portfolioId, rows) => {
-        const response = await admin.rpc("insert_due_lease_receivables", {
+      listChanges: async (ids) => listByIds("lease_amendment_changes", "amendment_id", ids),
+      insert: async (portfolioId, rows, { lease, businessDate }) => {
+        const response = await admin.rpc("apply_due_lease_schedule", {
           p_portfolio_id: portfolioId,
+          p_lease_id: lease.id,
+          p_expected_updated_at: lease.updated_at,
+          p_business_date: businessDate,
           p_rows: rows,
         });
         if (response.error) throw new Error(response.error.message);
-        if (typeof response.data !== "number" || !Number.isInteger(response.data)) {
-          throw new Error("The database did not confirm the receivable insertion count.");
+        const saved = response.data;
+        if (saved?.lease_id !== lease.id || !Number.isInteger(saved.inserted)) {
+          throw new Error("The database did not confirm the lease schedule.");
         }
-        return response.data;
+        if (saved.next_stage) lifecycle.push(saved);
+        return saved.inserted;
       },
     }, maxDate, undefined, dateForProperty);
 
-    if (result.incompleteLeaseIds.length > 0) {
-      console.error("Incomplete scheduled work", result.incompleteLeaseIds);
+    if (amendments.incompleteAmendmentIds.length || result.incompleteLeaseIds.length || result.incompletePortfolioIds?.length) {
+      console.error("Incomplete scheduled work", amendments.incompleteAmendmentIds, result.incompleteLeaseIds, result.incompletePortfolioIds);
       return json(409, { businessInstant: businessInstant.toISOString(), lifecycle, amendments, ...result });
     }
     const { error: healthError } = await admin.from("scheduled_job_health").upsert({

@@ -28,7 +28,10 @@ export interface DueReceivableStore {
   listUnits: (unitIds: string[]) => Promise<DatabaseRow[]>;
   listAmendments: (leaseIds: string[]) => Promise<DatabaseRow[]>;
   listChanges: (amendmentIds: string[]) => Promise<DatabaseRow[]>;
-  insert: (portfolioId: string, rows: DatabaseRow[]) => Promise<number>;
+  blockedLeaseIds?: readonly string[];
+  insert: (portfolioId: string, rows: DatabaseRow[], context: {
+    lease: DatabaseRow; businessDate: string;
+  }) => Promise<number>;
 }
 
 export function collectRowsById(
@@ -41,12 +44,12 @@ export function runDueReceivableJob(
   businessDate: string,
   genId?: (prefix: string) => string,
   dateForProperty?: (property: DatabaseRow) => string,
-): Promise<{ leasesExamined: number; rowsGenerated: number; rowsInserted: number; incompleteLeaseIds: string[] }>;
+): Promise<{ leasesExamined: number; rowsGenerated: number; rowsInserted: number; incompleteLeaseIds: string[]; incompletePortfolioIds?: string[] }>;
 export function runDueAmendmentJob(
   store: DueAmendmentStore,
   businessDate: string,
   genId?: (prefix?: string) => string,
-): Promise<{ amendmentsExamined: number; activatedAmendments: number; incompleteAmendmentIds: string[] }>;
+): Promise<{ amendmentsExamined: number; activatedAmendments: number; incompleteAmendmentIds: string[]; blockedLeaseIds: string[] }>;
 export function isCompleteAmendmentActivationResponse(args: DatabaseRow, data: unknown): boolean;
 export function calendarDateISO(date: Date, timeZone?: string): string;
 export const DEFAULT_BUSINESS_TIME_ZONE: "Europe/Brussels";

@@ -1049,8 +1049,9 @@ function computeReceivableStatus(item, asOfDate = localTodayISO()) {
   if (item.status === "cancelled" || item.status === "disputed" || item.status === "written-off") {
     return item.status;
   }
+  if (item.expectedAmount < 0 && item.outstandingAmount < 0) return "open";
   if (item.outstandingAmount <= 0) return "paid";
-  if (item.allocatedAmount > 0 && item.outstandingAmount > 0) {
+  if (item.allocatedAmount > 0 || (item.creditedAmount ?? 0) > 0) {
     return item.dueDate < asOfDate ? "overdue" : "partially-paid";
   }
   if (item.dueDate < asOfDate) return "overdue";
@@ -1117,6 +1118,39 @@ function isAllInclusive(lease) {
 }
 function hasContractualCharges(lease) {
   return getPricingMode(lease) !== "all-inclusive";
+}
+
+// src/lib/businessTimeZone.ts
+var DEFAULT_BUSINESS_TIME_ZONE = "Europe/Brussels";
+var COUNTRY_TIME_ZONES = {
+  AT: "Europe/Vienna",
+  BE: "Europe/Brussels",
+  CH: "Europe/Zurich",
+  CZ: "Europe/Prague",
+  DE: "Europe/Berlin",
+  DK: "Europe/Copenhagen",
+  ES: "Europe/Madrid",
+  FI: "Europe/Helsinki",
+  FR: "Europe/Paris",
+  GB: "Europe/London",
+  IE: "Europe/Dublin",
+  IT: "Europe/Rome",
+  LU: "Europe/Luxembourg",
+  NL: "Europe/Amsterdam",
+  NO: "Europe/Oslo",
+  PL: "Europe/Warsaw",
+  PT: "Europe/Lisbon",
+  SE: "Europe/Stockholm"
+};
+var BUSINESS_TIME_ZONE_OPTIONS = [
+  .../* @__PURE__ */ new Set([...Object.values(COUNTRY_TIME_ZONES), "Atlantic/Canary", "Atlantic/Azores"])
+].sort((a, b) => a.localeCompare(b));
+function defaultBusinessTimeZone(countryCode) {
+  return COUNTRY_TIME_ZONES[countryCode.toUpperCase()] ?? DEFAULT_BUSINESS_TIME_ZONE;
+}
+function propertyBusinessDateISO(property, instant = /* @__PURE__ */ new Date()) {
+  const timeZone = property?.timeZone || defaultBusinessTimeZone(property?.countryCode ?? "BE");
+  return calendarDateISO(instant, timeZone);
 }
 
 // src/lib/formatters.ts
@@ -1199,194 +1233,56 @@ function getIndexedRentTotal(lease, cycleStartDate, months) {
   return new Decimal(getIndexedMonthlyRent(lease, cycleStartDate)).times(months).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toNumber();
 }
 
-// src/lib/leaseReceivables.ts
-function cycleDueDate(cycleStart, dueDay) {
-  const [y, m] = cycleStart.split("-").map(Number);
-  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
-  const day = Math.min(Math.max(Math.floor(dueDay || 1), 1), lastDay);
-  return `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+// src/lib/dateValidation.ts
+function isISOCalendarDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = /* @__PURE__ */ new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
-function addMonthsISO2(iso, months) {
-  const [y, m, d] = iso.split("-").map(Number);
-  const lastDay = new Date(Date.UTC(y, m + months, 0)).getUTCDate();
-  const dt = new Date(Date.UTC(y, m - 1 + months, Math.min(d, lastDay)));
-  return dt.toISOString().slice(0, 10);
+
+// src/lib/leaseBillingCoverage.ts
+function indexationBillingError(lease, asOf) {
+  if (!lease.indexationEnabled || lease.monthlyRent === 0) return null;
+  const reason = lease.indexationBaseDate && !isISOCalendarDate(lease.indexationBaseDate) ? "missing-base-date" : computeLeaseIndexation(lease, asOf).reason;
+  return reason === "missing-base-date" || reason === "missing-index-values" ? `Indexation cannot be calculated for lease ${lease.id} on ${asOf}: ${reason}.` : null;
 }
-function addDaysISO2(iso, days) {
-  const [y, m, d] = iso.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
+function serviceStart(month, anchor, offset = 0) {
+  const [year, m] = month.split("-").map(Number);
+  const day = Math.min(Number(anchor.slice(8)), new Date(Date.UTC(year, m + offset, 0)).getUTCDate());
+  return new Date(Date.UTC(year, m - 1 + offset, day)).toISOString().slice(0, 10);
 }
-function getOpenEndedReceivableThroughDate(today, rentFormula, scheduleStartDate, leadDays = 0, dueDay) {
-  const rawMonths = Number(rentFormula);
-  const months = Number.isFinite(rawMonths) ? Math.max(1, Math.floor(rawMonths)) : 1;
-  if (!scheduleStartDate) return addDaysISO2(addMonthsISO2(today, months), -1);
-  const horizon = addDaysISO2(today, Math.max(0, leadDays));
-  let offset = 0;
-  while ((dueDay == null ? addMonthsISO2(scheduleStartDate, offset + months) : cycleDueDate(addMonthsISO2(scheduleStartDate, offset + months), dueDay)) <= horizon) {
-    offset += months;
-  }
-  return addDaysISO2(addMonthsISO2(scheduleStartDate, offset + months), -1);
+function isCycleBoundary(date, anchor, months) {
+  const offset = (Number(date.slice(0, 4)) - Number(anchor.slice(0, 4))) * 12 + Number(date.slice(5, 7)) - Number(anchor.slice(5, 7));
+  return offset >= 0 && offset % months === 0 && serviceStart(date, anchor) === date;
 }
-function getLeaseBillingSlotKey(r) {
-  return [r.leaseId, r.itemType, r.periodMonth, r.dueDate].join(":");
+function billingEnd(lease) {
+  const closed = lease.lifecycleStage === "ended" || lease.lifecycleStage === "terminated";
+  const planned = closed ? [] : [lease.moveOutScheduledDate, lease.intendedMoveOutDate];
+  return [lease.endDate, lease.moveOutActualDate, ...planned].filter((date) => !!date).sort()[0];
 }
-function reconcileActivatedAmendmentReceivables(existingReceivables, regeneratedReceivables, leaseId, effectiveDate, protectedReceivableIds = /* @__PURE__ */ new Set()) {
-  const removedReceivables = existingReceivables.filter(
-    (ri) => ri.leaseId === leaseId && ri.origin === "lease-schedule" && ri.dueDate >= effectiveDate && (ri.status === "open" || ri.status === "overdue") && ri.allocatedAmount <= 0 && !protectedReceivableIds.has(ri.id)
-  );
-  const keptReceivables = existingReceivables.filter(
-    (ri) => ri.leaseId !== leaseId || ri.origin !== "lease-schedule" || ri.dueDate < effectiveDate || ri.status !== "open" && ri.status !== "overdue" || ri.allocatedAmount > 0 || protectedReceivableIds.has(ri.id)
-  );
-  const keptSlots = new Set(keptReceivables.filter((item) => item.origin === "lease-schedule").map(getLeaseBillingSlotKey));
-  const keptCycles = /* @__PURE__ */ new Map();
-  const cycleKey = (item) => [item.leaseId, item.itemType, item.periodMonth].join(":");
-  for (const item of keptReceivables) {
-    if (item.leaseId !== leaseId || item.origin !== "lease-schedule") continue;
-    const key = cycleKey(item);
-    if (!keptCycles.has(key)) keptCycles.set(key, /* @__PURE__ */ new Set());
-    keptCycles.get(key).add(item.cycleEndDate ?? null);
-  }
-  const freshReceivables = regeneratedReceivables.filter((ri) => {
-    if (ri.leaseId !== leaseId || ri.dueDate < effectiveDate) return false;
-    const slot = getLeaseBillingSlotKey(ri);
-    if (keptSlots.has(slot)) return false;
-    const key = cycleKey(ri);
-    const ends = keptCycles.get(key);
-    if (ends?.has(null) || ends?.has(ri.cycleEndDate ?? null) || ri.cycleEndDate == null && ends && ends.size > 0) return false;
-    keptSlots.add(slot);
-    if (!ends) keptCycles.set(key, /* @__PURE__ */ new Set([ri.cycleEndDate ?? null]));
-    else ends.add(ri.cycleEndDate ?? null);
-    return true;
+function protectedBill(row, linked) {
+  return !["open", "overdue"].includes(row.status) || row.allocatedAmount !== 0 || (row.creditedAmount ?? 0) !== 0 || linked.has(row.id) || row.outstandingAmount != null && row.expectedAmount != null && row.outstandingAmount !== row.expectedAmount;
+}
+function incompatibleBillingRows(lease, anchor, fromDate, rows, linked, previousLease) {
+  const months = lease.rentFormula || 1;
+  const end = billingEnd(lease);
+  return rows.filter((row) => {
+    if (row.leaseId !== lease.id || row.origin !== "lease-schedule" || !["rent", "charges"].includes(row.itemType) || row.status === "cancelled") return false;
+    if (row.dueDate >= fromDate && !protectedBill(row, linked)) return false;
+    const period = row.periodMonth || row.dueDate.slice(0, 7);
+    if (row.cycleEndDate ? row.cycleEndDate < fromDate : period < fromDate.slice(0, 7)) return false;
+    if (!row.periodMonth || !isISOCalendarDate(period + "-01")) return true;
+    const start = serviceStart(period, anchor);
+    if (!isCycleBoundary(start, anchor, months) || end && start > end) return true;
+    const next = new Date(serviceStart(period, anchor, months));
+    next.setUTCDate(next.getUTCDate() - 1);
+    const last = next.toISOString().slice(0, 10);
+    if (!row.cycleEndDate) {
+      const priorEnd = previousLease && billingEnd(previousLease);
+      return !(months === 1 && previousLease?.rentFormula === 1 && previousLease.startDate === lease.startDate && anchor === lease.startDate && anchor.endsWith("-01") && period === row.dueDate.slice(0, 7) && (!priorEnd || priorEnd >= last) && (!end || end >= last));
+    }
+    return row.cycleEndDate !== (end && end < last ? end : last);
   });
-  return {
-    nextReceivables: [...keptReceivables, ...freshReceivables],
-    removedReceivables,
-    freshReceivables
-  };
-}
-function minDate(...dates) {
-  const valid = dates.filter((d) => !!d);
-  if (valid.length === 0) return null;
-  return valid.sort()[0];
-}
-function assignmentForCycle(cycleStart, assignments, units) {
-  const active = assignments?.filter(
-    (a) => a.startDate <= cycleStart && (!a.endDate || a.endDate >= cycleStart)
-  );
-  if (!units) return void 0;
-  const mainUnitIds = new Set(units.filter((unit) => !isAncillaryUnitType(unit.unitType)).map((unit) => unit.id));
-  return active?.filter((a) => mainUnitIds.has(a.unitId)).sort((a, b) => a.startDate.localeCompare(b.startDate) || a.unitId.localeCompare(b.unitId))[0];
-}
-function generateLeaseReceivables(lease, opts) {
-  const { currencyCode, genId, leadDays } = opts;
-  const today = opts.today ?? localTodayISO();
-  const receivables = [];
-  const unassignedCycleStarts = [];
-  if (lease.lifecycleStage !== "signed" && lease.lifecycleStage !== "active") {
-    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
-  }
-  if (!lease.id || !lease.primaryTenantId || !lease.propertyId || !lease.startDate || !lease.endDate && !opts.openEndedThroughDate) {
-    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
-  }
-  const effectiveEndDate = minDate(
-    lease.endDate || opts.openEndedThroughDate,
-    lease.moveOutActualDate,
-    lease.moveOutScheduledDate,
-    lease.intendedMoveOutDate
-  ) ?? lease.endDate ?? opts.openEndedThroughDate;
-  if (!effectiveEndDate) {
-    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
-  }
-  const scheduleStartDate = opts.scheduleStartDate && opts.scheduleStartDate > lease.startDate ? opts.scheduleStartDate : lease.startDate;
-  if (effectiveEndDate < scheduleStartDate) {
-    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
-  }
-  const scheduleLease = { ...lease, startDate: scheduleStartDate, endDate: effectiveEndDate };
-  const cycles = computeCycles(scheduleLease);
-  const isAdvance = (lease.rentFormula || 1) > 1;
-  const allInclusive = isAllInclusive(lease);
-  const dueDay = lease.dueDayOfMonth || 1;
-  const horizonDate = new Date(Date.UTC(
-    Number(today.slice(0, 4)),
-    Number(today.slice(5, 7)) - 1,
-    Number(today.slice(8, 10)) + Math.max(0, leadDays ?? 0)
-  )).toISOString().slice(0, 10);
-  for (const cycle of cycles) {
-    const nominalDueDate = cycleDueDate(cycle.startDate, dueDay);
-    const dueDate = opts.scheduleStartDate && opts.scheduleStartDate > lease.startDate && cycle.index === 1 && nominalDueDate < scheduleStartDate ? scheduleStartDate : nominalDueDate;
-    if (cycle.index > 1 && dueDate > horizonDate) continue;
-    const assignment = assignmentForCycle(cycle.startDate, opts.assignments, opts.units);
-    const unitId = opts.assignments ? assignment?.unitId : lease.unitId;
-    if (!unitId) {
-      unassignedCycleStarts.push(cycle.startDate);
-      continue;
-    }
-    const periodMonth = cycle.startDate.slice(0, 7);
-    const cycleSuffix = isAdvance ? ` (cycle ${cycle.index}, ${cycle.months} mo)` : "";
-    const cycleLease = opts.leaseForCycle?.(cycle, dueDate) ?? lease;
-    if (!cycleLease.primaryTenantId) {
-      unassignedCycleStarts.push(cycle.startDate);
-      continue;
-    }
-    const indexedRentTotal = getIndexedRentTotal(cycleLease, cycle.startDate, cycle.months);
-    if (indexedRentTotal > 0) {
-      const rentItem = {
-        id: genId("ri"),
-        leaseId: lease.id,
-        tenantId: cycleLease.primaryTenantId,
-        propertyId: lease.propertyId,
-        unitId,
-        itemType: "rent",
-        label: allInclusive ? isAdvance ? `All-inclusive rent \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly all-inclusive rent" : isAdvance ? `Rent \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly Rent",
-        periodMonth,
-        dueDate,
-        currencyCode,
-        expectedAmount: indexedRentTotal,
-        allocatedAmount: 0,
-        outstandingAmount: indexedRentTotal,
-        status: "open",
-        priority: 10,
-        origin: "lease-schedule",
-        notes: "",
-        cycleIndex: cycle.index,
-        cycleEndDate: cycle.endDate,
-        createdAt: today,
-        updatedAt: today
-      };
-      rentItem.status = computeReceivableStatus(rentItem, today.slice(0, 10));
-      receivables.push(rentItem);
-    }
-    const chargesTotal = roundMoney(cycleLease.monthlyCharges * cycle.months);
-    if (!allInclusive && chargesTotal > 0) {
-      const chargesItem = {
-        id: genId("ri"),
-        leaseId: lease.id,
-        tenantId: cycleLease.primaryTenantId,
-        propertyId: lease.propertyId,
-        unitId,
-        itemType: "charges",
-        label: isAdvance ? `Charges \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly Charges",
-        periodMonth,
-        dueDate,
-        currencyCode,
-        expectedAmount: chargesTotal,
-        allocatedAmount: 0,
-        outstandingAmount: chargesTotal,
-        status: "open",
-        priority: 20,
-        origin: "lease-schedule",
-        notes: "",
-        cycleIndex: cycle.index,
-        cycleEndDate: cycle.endDate,
-        createdAt: today,
-        updatedAt: today
-      };
-      chargesItem.status = computeReceivableStatus(chargesItem, today.slice(0, 10));
-      receivables.push(chargesItem);
-    }
-  }
-  return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
 }
 
 // src/lib/leaseAssignments.ts
@@ -1475,44 +1371,9 @@ function formatOverlapConflictMessage(hit, labels) {
   return `Unit ${labels.unitLabel} is not available for ${proposedRange}: it overlaps lease ${labels.leaseRef} (${hit.otherStage}) during ${occupiedRange}.${availability}`;
 }
 
-// src/lib/businessTimeZone.ts
-var DEFAULT_BUSINESS_TIME_ZONE = "Europe/Brussels";
-var COUNTRY_TIME_ZONES = {
-  AT: "Europe/Vienna",
-  BE: "Europe/Brussels",
-  CH: "Europe/Zurich",
-  CZ: "Europe/Prague",
-  DE: "Europe/Berlin",
-  DK: "Europe/Copenhagen",
-  ES: "Europe/Madrid",
-  FI: "Europe/Helsinki",
-  FR: "Europe/Paris",
-  GB: "Europe/London",
-  IE: "Europe/Dublin",
-  IT: "Europe/Rome",
-  LU: "Europe/Luxembourg",
-  NL: "Europe/Amsterdam",
-  NO: "Europe/Oslo",
-  PL: "Europe/Warsaw",
-  PT: "Europe/Lisbon",
-  SE: "Europe/Stockholm"
-};
-var BUSINESS_TIME_ZONE_OPTIONS = [
-  .../* @__PURE__ */ new Set([...Object.values(COUNTRY_TIME_ZONES), "Atlantic/Canary", "Atlantic/Azores"])
-].sort((a, b) => a.localeCompare(b));
-function defaultBusinessTimeZone(countryCode) {
-  return COUNTRY_TIME_ZONES[countryCode.toUpperCase()] ?? DEFAULT_BUSINESS_TIME_ZONE;
-}
-function propertyBusinessDateISO(property, instant = /* @__PURE__ */ new Date()) {
-  const timeZone = property?.timeZone || defaultBusinessTimeZone(property?.countryCode ?? "BE");
-  return calendarDateISO(instant, timeZone);
-}
-
-// src/lib/dateValidation.ts
-function isISOCalendarDate(value) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = /* @__PURE__ */ new Date(`${value}T00:00:00.000Z`);
-  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+// src/lib/amendmentOrder.ts
+function compareAmendments(a, b) {
+  return a.effectiveDate.localeCompare(b.effectiveDate) || a.amendmentNumber - b.amendmentNumber || a.id.localeCompare(b.id);
 }
 
 // src/lib/integrity/amendmentIntegrity.ts
@@ -1531,6 +1392,9 @@ function validateAmendment(amendment, changes, s, businessDate) {
     blockers.push({ code: "AMD_LEASE_MISSING", message: "Lease no longer exists" });
     return blocked(blockers);
   }
+  if (lease.lifecycleStage === "pending-signature") {
+    blockers.push({ code: "AMD_UNSIGNED", message: "Sign the lease before applying an amendment." });
+  }
   if (lease.lifecycleStage === "draft") {
     blockers.push({
       code: "AMD_LEASE_DRAFT",
@@ -1547,8 +1411,15 @@ function validateAmendment(amendment, changes, s, businessDate) {
     blockers.push({ code: "AMD_INVALID_SIGNED_DATE", message: "Signed date must be a valid calendar date" });
   }
   const today = businessDate ?? propertyBusinessDateISO(
-    s.properties?.find((candidate) => candidate.id === lease.propertyId)
+    s.properties?.find((candidate2) => candidate2.id === lease.propertyId)
   );
+  const candidate = amendment.amendmentNumber ? amendment : { ...amendment, amendmentNumber: Number.MAX_SAFE_INTEGER };
+  if (amendment.effectiveDate && amendment.effectiveDate <= today) {
+    const earlier = s.amendments.find((other) => other.leaseId === lease.id && other.status === "scheduled" && other.id !== amendment.id && compareAmendments(other, candidate) < 0);
+    if (earlier) {
+      blockers.push({ code: "AMD_PREDECESSOR", message: `Resolve scheduled amendment #${earlier.amendmentNumber} first.` });
+    }
+  }
   if (amendment.effectiveDate && amendment.effectiveDate < today) {
     warnings.push({
       code: "AMD_EFFECTIVE_IN_PAST",
@@ -1557,7 +1428,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
     });
   }
   if (amendment.effectiveDate && s.amendments.some(
-    (other) => other.id !== amendment.id && other.leaseId === lease.id && other.status === "active" && other.effectiveDate > amendment.effectiveDate
+    (other) => other.id !== amendment.id && other.leaseId === lease.id && other.status === "active" && compareAmendments(other, candidate) > 0
   )) {
     blockers.push({
       code: "AMD_BEFORE_ACTIVE",
@@ -1588,7 +1459,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
     }
     for (const other of s.amendments) {
       if (other.id === amendment.id || other.status !== "scheduled") continue;
-      const owner = s.leases.find((candidate) => candidate.id === other.leaseId);
+      const owner = s.leases.find((candidate2) => candidate2.id === other.leaseId);
       if (!owner || owner.lifecycleStage === "terminated" || owner.lifecycleStage === "ended") continue;
       for (const change of s.amendmentChanges ?? []) {
         if (change.amendmentId !== other.id || change.metadata?.unitId !== unitId) continue;
@@ -1609,7 +1480,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
     rentShare: a.rentShare ?? 0,
     chargesShare: a.chargesShare ?? 0
   }));
-  const validAmount = (value) => (typeof value === "number" || typeof value === "string" && value.trim().length > 0) && Number.isFinite(Number(value)) && Number(value) >= 0;
+  const validAmount2 = (value) => (typeof value === "number" || typeof value === "string" && value.trim().length > 0) && Number.isFinite(Number(value)) && Number(value) >= 0;
   for (const c of changes) {
     const targetsUnit = ["unitAssignments", "unitRentShare", "unitChargesShare", "unitEndDate"].includes(c.fieldName);
     const unitId = c.metadata?.unitId;
@@ -1621,7 +1492,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
       blockers.push({ code: "AMD_UNIT_NOT_ASSIGNED", unitId, message: "Unit to change is not assigned to this lease on the effective date" });
       continue;
     }
-    if ((c.fieldName === "unitRentShare" || c.fieldName === "unitChargesShare") && !validAmount(c.newValue)) {
+    if ((c.fieldName === "unitRentShare" || c.fieldName === "unitChargesShare") && !validAmount2(c.newValue)) {
       blockers.push({ code: "AMD_INVALID_UNIT_AMOUNT", unitId, message: "Unit rent and charges must be non-negative amounts" });
       continue;
     }
@@ -1634,7 +1505,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
     }
     if (c.fieldName === "unitAssignments" && c.changeType === "add" && c.metadata?.unitId) {
       const amounts = c.newValue;
-      if (!amounts || typeof amounts !== "object" || Array.isArray(amounts) || !validAmount(amounts.rentShare) || !validAmount(amounts.chargesShare)) {
+      if (!amounts || typeof amounts !== "object" || Array.isArray(amounts) || !validAmount2(amounts.rentShare) || !validAmount2(amounts.chargesShare)) {
         blockers.push({
           code: "AMD_INVALID_UNIT_AMOUNT",
           unitId,
@@ -1727,22 +1598,32 @@ function validateAmendment(amendment, changes, s, businessDate) {
       if (!v || typeof v !== "object" || Array.isArray(v) || typeof v.indexationEnabled !== "boolean") {
         blockers.push({ code: "AMD_INVALID_INDEXATION", message: "Indexation settings are incomplete" });
       } else if (v.indexationEnabled) {
-        if (v.indexationBaseIndex != null && (!validAmount(v.indexationBaseIndex) || Number(v.indexationBaseIndex) === 0)) {
+        if (v.indexationBaseIndex != null && (!validAmount2(v.indexationBaseIndex) || Number(v.indexationBaseIndex) === 0)) {
           blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationBaseIndex", message: "Indexation base index must be greater than 0" });
         }
-        if (v.indexationCurrentIndex != null && (!validAmount(v.indexationCurrentIndex) || Number(v.indexationCurrentIndex) === 0)) {
+        if (v.indexationCurrentIndex != null && (!validAmount2(v.indexationCurrentIndex) || Number(v.indexationCurrentIndex) === 0)) {
           blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationCurrentIndex", message: "Indexation current index must be greater than 0" });
         }
-        if (v.indexationCapPercent != null && !validAmount(v.indexationCapPercent)) {
+        if (v.indexationCapPercent != null && !validAmount2(v.indexationCapPercent)) {
           blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationCapPercent", message: "Indexation cap cannot be negative" });
+        }
+        const terms = { ...lease, ...v };
+        const error = indexationBillingError(terms, eff);
+        if (error) {
+          const missing = ["indexationBaseIndex", "indexationCurrentIndex"].filter((field) => terms[field] == null);
+          if (missing.length) {
+            for (const field of missing) blockers.push({ code: "AMD_INVALID_INDEXATION", field, message: error });
+          } else if (!blockers.some((issue) => issue.code === "AMD_INVALID_INDEXATION")) {
+            blockers.push({ code: "AMD_INVALID_INDEXATION", message: error });
+          }
         }
       }
     } else if (c.fieldName === "baseMonthlyRentTotal") {
-      if (!validAmount(c.newValue)) {
+      if (!validAmount2(c.newValue)) {
         blockers.push({ code: "AMD_INVALID_RENT", message: "Rent must be a non-negative amount" });
       }
     } else if (c.fieldName === "baseMonthlyChargesTotal") {
-      if (!validAmount(c.newValue)) {
+      if (!validAmount2(c.newValue)) {
         blockers.push({ code: "AMD_INVALID_CHARGES", message: "Charges must be a non-negative amount" });
       }
     } else if (c.fieldName === "leaseEndDate") {
@@ -1871,19 +1752,35 @@ function validateAmendment(amendment, changes, s, businessDate) {
       severity: "high"
     });
   }
-  if (changes.some((change) => change.fieldName === "rentFormula")) {
-    const crossingCycles = s.receivableItems.filter(
-      (ri) => ri.leaseId === lease.id && ri.origin === "lease-schedule" && (ri.itemType === "rent" || ri.itemType === "charges") && ri.dueDate < eff && !!ri.cycleEndDate && ri.cycleEndDate >= eff && ri.status !== "cancelled" && ri.status !== "written-off"
+  const formula = changes.find((change) => change.fieldName === "rentFormula");
+  if (formula && Number.isInteger(Number(formula.newValue)) && Number(formula.newValue) > 0) {
+    const prior = s.amendments.filter((other) => other.leaseId === lease.id && other.id !== amendment.id && other.status === "scheduled" && other.effectiveDate < eff).sort((a, b) => compareAmendments(b, a)).map((other) => ({ date: other.effectiveDate, change: s.amendmentChanges?.find(
+      (change) => change.amendmentId === other.id && change.fieldName === "rentFormula"
+    ) })).find((entry) => entry.change);
+    const anchor = prior?.date ?? getRentFormulaSegmentStart(lease, eff, s.amendments, s.amendmentChanges ?? []);
+    const months = Number(prior?.change?.newValue ?? lease.rentFormula);
+    const crossingCycles = incompatibleBillingRows(
+      { ...lease, rentFormula: Number(formula.newValue) },
+      eff,
+      eff,
+      s.receivableItems,
+      new Set(s.allocations?.map((item) => item.receivableItemId))
     );
     if (crossingCycles.length > 0) {
       blockers.push({
         code: "AMD_FORMULA_CROSSES_BILLED_CYCLE",
         message: `${crossingCycles.length} existing billed receivable(s) cover the new formula's effective date. Move the effective date after the billed cycle or reconcile those receivables before changing the formula`
       });
+    } else if (Number.isInteger(months) && months > 0 && !isCycleBoundary(eff, anchor, months)) {
+      blockers.push({
+        code: "AMD_FORMULA_CROSSES_BILLED_CYCLE",
+        field: "effectiveDate",
+        message: "The new formula must start on a billing cycle boundary. Move the effective date to the start of the next cycle."
+      });
     }
   }
   const allocatedFuture = s.receivableItems.filter(
-    (ri) => ri.leaseId === lease.id && ri.dueDate >= eff && ri.allocatedAmount > 0
+    (ri) => ri.leaseId === lease.id && ri.dueDate >= eff && (ri.allocatedAmount > 0 || (ri.creditedAmount ?? 0) !== 0)
   );
   if (allocatedFuture.length > 0) {
     warnings.push({
@@ -1909,10 +1806,7 @@ function validateAmendment(amendment, changes, s, businessDate) {
 
 // src/lib/amendments.ts
 function getLeaseAmendments(leaseId, amendments) {
-  return amendments.filter((a) => a.leaseId === leaseId).slice().sort((x, y) => {
-    if (x.effectiveDate !== y.effectiveDate) return x.effectiveDate.localeCompare(y.effectiveDate);
-    return x.amendmentNumber - y.amendmentNumber;
-  });
+  return amendments.filter((a) => a.leaseId === leaseId).sort(compareAmendments);
 }
 function getAmendmentChanges(amendmentId, changes) {
   return changes.filter((c) => c.amendmentId === amendmentId);
@@ -1947,7 +1841,7 @@ function getOriginalLeaseTerms(leaseId, s) {
   const originalAssignments = s.leaseUnitAssignments.filter(
     (a) => a.leaseId === leaseId && a.startDate <= lease.startDate
   );
-  const appliedChanges = getLeaseAmendments(leaseId, s.amendments).filter((a) => a.status === "active" || a.status === "ended").flatMap((a) => getAmendmentChanges(a.id, s.amendmentChanges));
+  const appliedChanges = getLeaseAmendments(leaseId, s.amendments).filter((a) => a.status === "active" || a.status === "ended" || a.status === "terminated").flatMap((a) => getAmendmentChanges(a.id, s.amendmentChanges));
   const firstOldValue = (fieldName) => appliedChanges.find((c) => c.fieldName === fieldName)?.oldValue;
   const rentWasAmended = appliedChanges.some((c) => c.fieldName === "unitRentShare" || c.fieldName === "baseMonthlyRentTotal" || c.fieldName === "unitAssignments");
   const chargesWereAmended = appliedChanges.some((c) => c.fieldName === "unitChargesShare" || c.fieldName === "baseMonthlyChargesTotal" || c.fieldName === "unitAssignments");
@@ -1971,6 +1865,7 @@ function getOriginalLeaseTerms(leaseId, s) {
   const originalCoTenants = firstOldValue("coTenantIds");
   const originalTenantIds = firstOldValue("tenantIds");
   const originalBillingTenant = firstOldValue("billingTenantId");
+  const initialPayer = typeof originalBillingTenant === "string" ? originalBillingTenant : typeof originalPrimaryTenant === "string" ? originalPrimaryTenant : lease.billingTenantId || lease.primaryTenantId;
   const originalIndexation = firstOldValue("indexationSettings");
   return {
     leaseId,
@@ -1990,7 +1885,7 @@ function getOriginalLeaseTerms(leaseId, s) {
     indexationRoundingMode: originalIndexation?.indexationRoundingMode ?? lease.indexationRoundingMode ?? "nearest-cent",
     indexationNotes: originalIndexation?.indexationNotes ?? lease.indexationNotes ?? "",
     tenantIds: Array.isArray(originalTenantIds) ? originalTenantIds : lease.tenantIds ?? [lease.primaryTenantId, ...lease.coTenantIds].filter(Boolean),
-    billingTenantId: typeof originalBillingTenant === "string" ? originalBillingTenant : lease.billingTenantId ?? lease.primaryTenantId,
+    billingTenantId: Array.isArray(originalTenantIds) && originalTenantIds.length && !originalTenantIds.includes(initialPayer) ? String(originalTenantIds[0]) : initialPayer,
     primaryTenantId: typeof originalPrimaryTenant === "string" ? originalPrimaryTenant : lease.primaryTenantId,
     coTenantIds: Array.isArray(originalCoTenants) ? originalCoTenants : [...lease.coTenantIds],
     units: originalAssignments.slice().sort((x, y) => {
@@ -2026,7 +1921,7 @@ function getEffectiveLeaseTerms(leaseId, date, s) {
   let hasStructuralUnitChange = false;
   const datedUnitEndChanges = [];
   for (const am of getLeaseAmendments(leaseId, s.amendments).filter(
-    (a) => (a.status === "active" || a.status === "ended") && a.effectiveDate <= date
+    (a) => (a.status === "active" || a.status === "ended" || a.status === "terminated") && a.effectiveDate <= date
   )) {
     const changes = getAmendmentChanges(am.id, s.amendmentChanges);
     const explicitRent = changes.some((c) => c.fieldName === "baseMonthlyRentTotal");
@@ -2099,6 +1994,9 @@ function getEffectiveLeaseTerms(leaseId, date, s) {
           break;
       }
     }
+    if (terms.tenantIds.length && !terms.tenantIds.includes(terms.billingTenantId)) {
+      terms.billingTenantId = terms.tenantIds[0];
+    }
     if (explicitRent) rentTotalSource = "explicit";
     else if (rentShareChange) rentTotalSource = "shares";
     if (explicitCharges) chargesTotalSource = "explicit";
@@ -2112,7 +2010,7 @@ function getEffectiveLeaseTerms(leaseId, date, s) {
   }
   const datedAssignments = s.leaseUnitAssignments.filter((a) => a.leaseId === leaseId && a.startDate <= date && !!a.endDate);
   if (lastEndChange === "unit" && !hasStructuralUnitChange && datedUnitEndChanges.length > 0) {
-    const allAppliedChanges = getLeaseAmendments(leaseId, s.amendments).filter((a) => a.status === "active" || a.status === "ended").flatMap((a) => getAmendmentChanges(a.id, s.amendmentChanges));
+    const allAppliedChanges = getLeaseAmendments(leaseId, s.amendments).filter((a) => a.status === "active" || a.status === "ended" || a.status === "terminated").flatMap((a) => getAmendmentChanges(a.id, s.amendmentChanges));
     const ends = originalUnitEndDates(lease, s, allAppliedChanges);
     for (const change of datedUnitEndChanges) {
       if (change.metadata?.unitId && ends.has(change.metadata.unitId)) {
@@ -2153,33 +2051,12 @@ function leaseForBillingCycle(lease, startDate, dueDate, state) {
   };
 }
 
-// src/lib/serverReceivableSchedule.ts
-function fromDatabaseRow(row) {
-  return Object.fromEntries(Object.entries(row).map(([key, value]) => [
-    key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()),
-    value
-  ]));
-}
-function generateServerScheduleResult(input) {
-  const lease = fromDatabaseRow(input.lease);
-  const assignments = input.assignments.map((row) => fromDatabaseRow(row));
-  const units = input.units.map((row) => fromDatabaseRow(row));
-  const amendments = input.amendments.map((row) => fromDatabaseRow(row));
-  const changes = input.changes.map((row) => fromDatabaseRow(row));
-  const tenantIds = Array.isArray(lease.tenantIds) ? lease.tenantIds : [];
-  lease.primaryTenantId = lease.billingTenantId || tenantIds[0] || "";
-  lease.coTenantIds = tenantIds.filter((id) => id !== lease.primaryTenantId);
-  lease.unitId = assignments[0]?.unitId ?? "";
-  lease.endDate = lease.endDate ?? "";
-  if (!lease.primaryTenantId || assignments.length === 0) {
-    return { receivables: [], unassignedCycleStarts: [], prepaymentReceipt: null, allocations: [] };
-  }
-  const validAmount = (value) => (typeof value === "number" || typeof value === "string" && value.trim().length > 0) && Number.isFinite(Number(value)) && Number(value) >= 0;
-  if (!Number.isInteger(lease.dueDayOfMonth) || lease.dueDayOfMonth < 1 || lease.dueDayOfMonth > 31 || !Number.isInteger(lease.rentFormula) || lease.rentFormula < 1 || !validAmount(input.lease.monthly_rent) || !validAmount(input.lease.monthly_charges) || !lease.startDate || lease.endDate && lease.endDate < lease.startDate) {
-    throw new Error(`Lease ${lease.id} has invalid billing terms; check due day, formula, amounts, and dates.`);
-  }
-  const segmentStart = getRentFormulaSegmentStart(lease, input.businessDate, amendments, changes);
-  const appliedAmendments = amendments.filter((amendment) => amendment.leaseId === lease.id && (amendment.status === "active" || amendment.status === "ended") && amendment.effectiveDate <= input.businessDate);
+// src/lib/leaseBillingTerms.ts
+var validAmount = (value) => (typeof value === "number" || typeof value === "string" && value.trim().length > 0) && Number.isFinite(Number(value)) && Number(value) >= 0;
+function resolveBillingHistory(lease, today, history) {
+  const { assignments, units, amendments, amendmentChanges: changes } = history;
+  const segmentStart = getRentFormulaSegmentStart(lease, today, amendments, changes);
+  const appliedAmendments = amendments.filter((amendment) => amendment.leaseId === lease.id && (amendment.status === "active" || amendment.status === "ended" || amendment.status === "terminated") && amendment.effectiveDate <= today);
   const appliedIds = new Set(appliedAmendments.map((amendment) => amendment.id));
   const appliedChanges = changes.filter((change) => appliedIds.has(change.amendmentId));
   for (const change of appliedChanges) {
@@ -2189,14 +2066,13 @@ function generateServerScheduleResult(input) {
       }
     }
     if (change.fieldName !== "indexationSettings") continue;
-    const required = [
-      "indexationEnabled",
-      "indexationBaseDate",
-      "indexationBaseIndex",
-      "indexationCurrentIndex",
-      "indexationCapPercent",
-      "indexationRoundingMode"
-    ];
+    const required = ["indexationEnabled", "indexationBaseDate", "indexationBaseIndex", "indexationCurrentIndex"];
+    for (const key of ["indexationCapPercent", "indexationRoundingMode"]) {
+      const fallback = key === "indexationCapPercent" ? null : "nearest-cent";
+      if ((lease[key] ?? fallback) !== fallback || [change.oldValue, change.newValue].some(
+        (value) => Object.prototype.hasOwnProperty.call(value ?? {}, key)
+      )) required.push(key);
+    }
     const validSnapshot = (value) => value && typeof value === "object" && !Array.isArray(value) && required.every((key) => Object.prototype.hasOwnProperty.call(value, key)) && typeof value.indexationEnabled === "boolean";
     if (!validSnapshot(change.oldValue) || !validSnapshot(change.newValue)) {
       throw new Error("Historical indexation terms are missing from an applied amendment.");
@@ -2219,23 +2095,255 @@ function generateServerScheduleResult(input) {
     amendments: appliedAmendments,
     amendmentChanges: appliedChanges
   };
+  return {
+    segmentStart,
+    leaseForCycle(start, due) {
+      const terms = appliedAmendments.length ? leaseForBillingCycle(lease, start, due, termState) : lease;
+      const error = indexationBillingError(terms, start);
+      if (error) throw new Error(error);
+      return terms;
+    }
+  };
+}
+
+// src/lib/leaseReceivables.ts
+function cycleDueDate(cycleStart, dueDay) {
+  const [y, m] = cycleStart.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const day = Math.min(Math.max(Math.floor(dueDay || 1), 1), lastDay);
+  return `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+function addMonthsISO2(iso, months) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m + months, 0)).getUTCDate();
+  const dt = new Date(Date.UTC(y, m - 1 + months, Math.min(d, lastDay)));
+  return dt.toISOString().slice(0, 10);
+}
+function addDaysISO2(iso, days) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+function getOpenEndedReceivableThroughDate(today, rentFormula, scheduleStartDate, leadDays = 0, dueDay) {
+  const rawMonths = Number(rentFormula);
+  const months = Number.isFinite(rawMonths) ? Math.max(1, Math.floor(rawMonths)) : 1;
+  if (!scheduleStartDate) return addDaysISO2(addMonthsISO2(today, months), -1);
+  const horizon = addDaysISO2(today, Math.max(0, leadDays));
+  let offset = 0;
+  while ((dueDay == null ? addMonthsISO2(scheduleStartDate, offset + months) : cycleDueDate(addMonthsISO2(scheduleStartDate, offset + months), dueDay)) <= horizon) {
+    offset += months;
+  }
+  return addDaysISO2(addMonthsISO2(scheduleStartDate, offset + months), -1);
+}
+function getLeaseBillingSlotKey(r) {
+  return [r.leaseId, r.itemType, r.periodMonth, r.dueDate].join(":");
+}
+function reconcileActivatedAmendmentReceivables(existingReceivables, regeneratedReceivables, leaseId, effectiveDate, protectedReceivableIds = /* @__PURE__ */ new Set(), segmentStart) {
+  const removedReceivables = existingReceivables.filter(
+    (ri) => ri.leaseId === leaseId && ri.origin === "lease-schedule" && ri.dueDate >= effectiveDate && !protectedBill(ri, protectedReceivableIds)
+  );
+  const keptReceivables = existingReceivables.filter(
+    (ri) => ri.leaseId !== leaseId || ri.origin !== "lease-schedule" || ri.dueDate < effectiveDate || protectedBill(ri, protectedReceivableIds)
+  );
+  const keptSlots = new Set(keptReceivables.filter((item) => item.origin === "lease-schedule").map(getLeaseBillingSlotKey));
+  const keptCycles = /* @__PURE__ */ new Map();
+  const cycleKey = (item) => [item.leaseId, item.itemType, item.periodMonth].join(":");
+  for (const item of keptReceivables) {
+    if (item.leaseId !== leaseId || item.origin !== "lease-schedule") continue;
+    const key = cycleKey(item);
+    if (!keptCycles.has(key)) keptCycles.set(key, /* @__PURE__ */ new Set());
+    keptCycles.get(key).add(item.cycleEndDate ?? null);
+  }
+  const freshReceivables = regeneratedReceivables.filter((ri) => {
+    if (ri.leaseId !== leaseId || ri.dueDate < effectiveDate) return false;
+    if (ri.cycleEndDate && ri.periodMonth) {
+      const start = serviceStart(ri.periodMonth, segmentStart || ri.dueDate);
+      const conflict = keptReceivables.find(
+        (item) => item.leaseId === leaseId && item.origin === "lease-schedule" && item.itemType === ri.itemType && item.status !== "cancelled" && item.cycleEndDate && item.cycleEndDate >= start && serviceStart(item.periodMonth ?? item.dueDate, segmentStart || item.dueDate) <= ri.cycleEndDate && (item.periodMonth !== ri.periodMonth || item.cycleEndDate !== ri.cycleEndDate)
+      );
+      if (conflict) throw new Error(`A retained bill for ${conflict.periodMonth} overlaps the proposed billing period.`);
+    }
+    const slot = getLeaseBillingSlotKey(ri);
+    if (keptSlots.has(slot)) return false;
+    const key = cycleKey(ri);
+    const ends = keptCycles.get(key);
+    if (ends?.has(null) || ends?.has(ri.cycleEndDate ?? null) || ri.cycleEndDate == null && ends && ends.size > 0) return false;
+    keptSlots.add(slot);
+    if (!ends) keptCycles.set(key, /* @__PURE__ */ new Set([ri.cycleEndDate ?? null]));
+    else ends.add(ri.cycleEndDate ?? null);
+    return true;
+  });
+  return {
+    nextReceivables: [...keptReceivables, ...freshReceivables],
+    removedReceivables,
+    freshReceivables
+  };
+}
+function minDate(...dates) {
+  const valid = dates.filter((d) => !!d);
+  if (valid.length === 0) return null;
+  return valid.sort()[0];
+}
+function assignmentForCycle(cycleStart, assignments, units) {
+  const active = assignments?.filter(
+    (a) => a.startDate <= cycleStart && (!a.endDate || a.endDate >= cycleStart)
+  );
+  if (!units) return void 0;
+  const mainUnitIds = new Set(units.filter((unit) => !isAncillaryUnitType(unit.unitType)).map((unit) => unit.id));
+  return active?.filter((a) => mainUnitIds.has(a.unitId)).sort((a, b) => a.startDate.localeCompare(b.startDate) || a.unitId.localeCompare(b.unitId))[0];
+}
+function generateLeaseReceivables(lease, opts) {
+  const { currencyCode, genId, leadDays } = opts;
+  const today = opts.today ?? localTodayISO();
+  const receivables = [];
+  const unassignedCycleStarts = [];
+  if (lease.lifecycleStage !== "signed" && lease.lifecycleStage !== "active") {
+    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
+  }
+  if (!lease.id || !lease.primaryTenantId || !lease.propertyId || !lease.startDate) {
+    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
+  }
+  const history = opts.history && resolveBillingHistory(lease, today, opts.history);
+  const anchor = history?.segmentStart ?? opts.scheduleStartDate;
+  const scheduleStartDate = anchor && anchor > lease.startDate ? anchor : lease.startDate;
+  const through = opts.openEndedThroughDate ?? (history && !lease.endDate ? getOpenEndedReceivableThroughDate(today, lease.rentFormula, scheduleStartDate, leadDays, lease.dueDayOfMonth) : void 0);
+  const effectiveEndDate = minDate(lease.endDate || through, billingEnd(lease));
+  if (opts.replacement) {
+    const { fromDate, existing, linked } = opts.replacement;
+    const cutoff = history && scheduleStartDate > lease.startDate && scheduleStartDate > fromDate ? scheduleStartDate : fromDate;
+    const conflicts = incompatibleBillingRows(lease, scheduleStartDate, cutoff, existing, linked, opts.replacement.previousLease);
+    if (conflicts.length) {
+      throw new Error(opts.replacement.conflictMessage ?? `A retained bill for ${conflicts[0].periodMonth} does not match the proposed billing period. Review it before changing the schedule.`);
+    }
+  }
+  if (!effectiveEndDate) {
+    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
+  }
+  if (effectiveEndDate < scheduleStartDate) {
+    return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
+  }
+  const scheduleLease = { ...lease, startDate: scheduleStartDate, endDate: effectiveEndDate };
+  const cycles = computeCycles(scheduleLease);
+  const isAdvance = (lease.rentFormula || 1) > 1;
+  const allInclusive = isAllInclusive(lease);
+  const dueDay = lease.dueDayOfMonth || 1;
+  const horizonDate = new Date(Date.UTC(
+    Number(today.slice(0, 4)),
+    Number(today.slice(5, 7)) - 1,
+    Number(today.slice(8, 10)) + Math.max(0, leadDays ?? 0)
+  )).toISOString().slice(0, 10);
+  for (const cycle of cycles) {
+    const nominalDueDate = cycleDueDate(cycle.startDate, dueDay);
+    const dueDate = scheduleStartDate > lease.startDate && cycle.index === 1 && nominalDueDate < scheduleStartDate ? scheduleStartDate : nominalDueDate;
+    if (cycle.index > 1 && dueDate > horizonDate && effectiveEndDate > today) continue;
+    const assignments = opts.history?.assignments ?? opts.assignments;
+    const assignment = assignmentForCycle(cycle.startDate, assignments, opts.history?.units ?? opts.units);
+    const unitId = assignments ? assignment?.unitId : lease.unitId;
+    if (!unitId) {
+      unassignedCycleStarts.push(cycle.startDate);
+      continue;
+    }
+    const periodMonth = cycle.startDate.slice(0, 7);
+    const cycleSuffix = isAdvance ? ` (cycle ${cycle.index}, ${cycle.months} mo)` : "";
+    const cycleLease = history?.leaseForCycle(cycle.startDate, dueDate) ?? opts.leaseForCycle?.(cycle, dueDate) ?? lease;
+    if (!history) {
+      const error = indexationBillingError(cycleLease, cycle.startDate);
+      if (error) throw new Error(error);
+    }
+    if (!cycleLease.primaryTenantId) {
+      unassignedCycleStarts.push(cycle.startDate);
+      continue;
+    }
+    const indexedRentTotal = getIndexedRentTotal(cycleLease, cycle.startDate, cycle.months);
+    if (indexedRentTotal > 0) {
+      const rentItem = {
+        id: genId("ri"),
+        leaseId: lease.id,
+        tenantId: cycleLease.primaryTenantId,
+        propertyId: lease.propertyId,
+        unitId,
+        itemType: "rent",
+        label: allInclusive ? isAdvance ? `All-inclusive rent \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly all-inclusive rent" : isAdvance ? `Rent \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly Rent",
+        periodMonth,
+        dueDate,
+        currencyCode,
+        expectedAmount: indexedRentTotal,
+        allocatedAmount: 0,
+        outstandingAmount: indexedRentTotal,
+        status: "open",
+        priority: 10,
+        origin: "lease-schedule",
+        notes: "",
+        cycleIndex: cycle.index,
+        cycleEndDate: cycle.endDate,
+        createdAt: today,
+        updatedAt: today
+      };
+      rentItem.status = computeReceivableStatus(rentItem, today.slice(0, 10));
+      receivables.push(rentItem);
+    }
+    const chargesTotal = roundMoney(cycleLease.monthlyCharges * cycle.months);
+    if (!allInclusive && chargesTotal > 0) {
+      const chargesItem = {
+        id: genId("ri"),
+        leaseId: lease.id,
+        tenantId: cycleLease.primaryTenantId,
+        propertyId: lease.propertyId,
+        unitId,
+        itemType: "charges",
+        label: isAdvance ? `Charges \u2014 ${cycle.months}-month advance${cycleSuffix}` : "Monthly Charges",
+        periodMonth,
+        dueDate,
+        currencyCode,
+        expectedAmount: chargesTotal,
+        allocatedAmount: 0,
+        outstandingAmount: chargesTotal,
+        status: "open",
+        priority: 20,
+        origin: "lease-schedule",
+        notes: "",
+        cycleIndex: cycle.index,
+        cycleEndDate: cycle.endDate,
+        createdAt: today,
+        updatedAt: today
+      };
+      chargesItem.status = computeReceivableStatus(chargesItem, today.slice(0, 10));
+      receivables.push(chargesItem);
+    }
+  }
+  return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [], segmentStart: history?.segmentStart };
+}
+
+// src/lib/serverReceivableSchedule.ts
+function fromDatabaseRow(row) {
+  return Object.fromEntries(Object.entries(row).map(([key, value]) => [
+    key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()),
+    value
+  ]));
+}
+function generateServerScheduleResult(input) {
+  const lease = fromDatabaseRow(input.lease);
+  const assignments = input.assignments.map((row) => fromDatabaseRow(row));
+  const units = input.units.map((row) => fromDatabaseRow(row));
+  const amendments = input.amendments.map((row) => fromDatabaseRow(row));
+  const changes = input.changes.map((row) => fromDatabaseRow(row));
+  const tenantIds = Array.isArray(lease.tenantIds) ? lease.tenantIds : [];
+  lease.primaryTenantId = lease.billingTenantId || tenantIds[0] || "";
+  lease.coTenantIds = tenantIds.filter((id) => id !== lease.primaryTenantId);
+  lease.unitId = assignments[0]?.unitId ?? "";
+  lease.endDate = lease.endDate ?? "";
+  if (!lease.primaryTenantId || assignments.length === 0) {
+    return { receivables: [], unassignedCycleStarts: [], prepaymentReceipt: null, allocations: [] };
+  }
+  if (!Number.isInteger(lease.dueDayOfMonth) || lease.dueDayOfMonth < 1 || lease.dueDayOfMonth > 31 || !Number.isInteger(lease.rentFormula) || lease.rentFormula < 1 || !validAmount(input.lease.monthly_rent) || !validAmount(input.lease.monthly_charges) || !lease.startDate || lease.endDate && lease.endDate < lease.startDate) {
+    throw new Error(`Lease ${lease.id} has invalid billing terms; check due day, formula, amounts, and dates.`);
+  }
   return generateLeaseReceivables(lease, {
     currencyCode: input.currencyCode,
     genId: input.genId,
     today: input.businessDate,
     leadDays: input.leadDays,
-    assignments,
-    units,
-    scheduleStartDate: segmentStart,
-    leaseForCycle: (cycle, dueDate) => {
-      const cycleLease = appliedAmendments.length ? leaseForBillingCycle(lease, cycle.startDate, dueDate, termState) : lease;
-      const indexation = computeLeaseIndexation(cycleLease, cycle.startDate);
-      if (cycleLease.monthlyRent > 0 && (indexation.reason === "missing-index-values" || indexation.reason === "missing-base-date")) {
-        throw new Error(`Indexation cannot be calculated for lease ${lease.id} on ${cycle.startDate}: ${indexation.reason}.`);
-      }
-      return cycleLease;
-    },
-    openEndedThroughDate: lease.endDate ? void 0 : getOpenEndedReceivableThroughDate(input.businessDate, lease.rentFormula, segmentStart, input.leadDays, lease.dueDayOfMonth)
+    history: { assignments, units, amendments, amendmentChanges: changes }
   });
 }
 function toServerReceivableRow(item, portfolioId) {
@@ -2249,7 +2357,6 @@ function toServerReceivableRow(item, portfolioId) {
 
 // src/lib/serverReceivableJob.ts
 var PAGE_SIZE = 50;
-var INSERT_BATCH_SIZE = 500;
 var isValidBusinessDate = isISOCalendarDate;
 function nextPageCursor(rows, previous) {
   let cursor = previous;
@@ -2281,92 +2388,113 @@ async function runDueReceivableJob(store, businessDate, genId = () => crypto.ran
     rowsInserted: 0,
     incompleteLeaseIds: []
   };
+  const blocked2 = new Set(store.blockedLeaseIds);
+  result.incompleteLeaseIds.push(...blocked2);
+  let firstStoreError;
+  let confirmed = 0;
+  async function processPortfolio(portfolio, portfolioId) {
+    const leadDays = Number(portfolio.receivable_lead_days ?? 15);
+    if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > 120) {
+      throw new Error(`Invalid receivable lead time for portfolio ${portfolioId}.`);
+    }
+    for (let leaseCursor = null; ; ) {
+      const page = await store.listLeases(portfolioId, leaseCursor, PAGE_SIZE);
+      if (page.length === 0) break;
+      if (page.length > PAGE_SIZE) throw new Error(`Scheduled receivable lease page exceeded its limit for ${portfolioId}.`);
+      leaseCursor = nextPageCursor(page, leaseCursor);
+      result.leasesExamined += page.length;
+      const leases = page.filter((row) => !blocked2.has(String(row.id)));
+      if (!leases.length) {
+        if (page.length < PAGE_SIZE) break;
+        continue;
+      }
+      const leaseIds = leases.map((row) => String(row.id));
+      const propertyIds = [...new Set(leases.map((row) => String(row.property_id)))];
+      const [properties, assignments, amendments] = await Promise.all([
+        store.listProperties(propertyIds),
+        store.listAssignments(leaseIds),
+        store.listAmendments(leaseIds)
+      ]);
+      const unitIds = [...new Set(assignments.map((row) => String(row.unit_id)))];
+      const units = unitIds.length > 0 ? await store.listUnits(unitIds) : [];
+      const changes = amendments.length > 0 ? await store.listChanges(amendments.map((row) => String(row.id))) : [];
+      const propertyById = new Map(properties.map((row) => [String(row.id), row]));
+      const unitById = new Map(units.map((row) => [String(row.id), row]));
+      for (const lease of leases) {
+        const leaseId = String(lease.id);
+        try {
+          const property = propertyById.get(String(lease.property_id));
+          const propertyDate = property && dateForProperty ? dateForProperty(property) : businessDate;
+          if (!isValidBusinessDate(propertyDate)) {
+            throw new Error(`Invalid business date for property ${String(lease.property_id)}.`);
+          }
+          const leaseAssignments = assignments.filter((row) => row.lease_id === leaseId);
+          const tenantIds = Array.isArray(lease.tenant_ids) ? lease.tenant_ids : [];
+          const coverageDate = lease.end_date && String(lease.end_date) < propertyDate ? String(lease.end_date) : String(lease.start_date) > propertyDate ? String(lease.start_date) : propertyDate;
+          const hasCurrentMainAssignment = leaseAssignments.some((row) => {
+            const unit = unitById.get(String(row.unit_id));
+            return unit?.property_id === lease.property_id && unit?.portfolio_id === portfolioId && ["apartment", "studio", "office", "house", "commercial-unit"].includes(String(unit.unit_type)) && String(row.start_date) <= coverageDate && (!row.end_date || String(row.end_date) >= coverageDate);
+          });
+          if (!property || property.portfolio_id !== portfolioId || !hasCurrentMainAssignment || !(lease.billing_tenant_id || tenantIds[0])) {
+            result.incompleteLeaseIds.push(leaseId);
+            continue;
+          }
+          const leaseAmendments = amendments.filter((row) => row.lease_id === leaseId);
+          const amendmentIds = new Set(leaseAmendments.map((row) => row.id));
+          const generated = generateServerScheduleResult({
+            lease,
+            assignments: leaseAssignments,
+            units,
+            amendments: leaseAmendments,
+            changes: changes.filter((row) => amendmentIds.has(row.amendment_id)),
+            currencyCode: String(property.currency_code),
+            leadDays,
+            businessDate: propertyDate,
+            genId
+          });
+          if (generated.unassignedCycleStarts.length > 0) {
+            result.incompleteLeaseIds.push(leaseId);
+            console.error(`Due receivable schedule for lease ${leaseId} has no main unit assignment for cycles: ${generated.unassignedCycleStarts.join(", ")}`);
+            continue;
+          }
+          result.rowsGenerated += generated.receivables.length;
+          const rows = generated.receivables.map((item) => toServerReceivableRow(item, portfolioId));
+          try {
+            const inserted = await store.insert(portfolioId, rows, { lease, businessDate: propertyDate });
+            if (!Number.isInteger(inserted) || inserted < 0 || inserted > rows.length) {
+              throw new Error(`Invalid receivable insertion count for portfolio ${portfolioId}.`);
+            }
+            result.rowsInserted += inserted;
+            confirmed += 1;
+          } catch (error) {
+            firstStoreError ??= error;
+            throw error;
+          }
+        } catch (error) {
+          result.incompleteLeaseIds.push(leaseId);
+          console.error(`Due receivable schedule for lease ${leaseId} failed`, error);
+        }
+      }
+      if (page.length < PAGE_SIZE) break;
+    }
+  }
   for (let portfolioCursor = null; ; ) {
     const portfolios = await store.listPortfolios(portfolioCursor, PAGE_SIZE);
     if (portfolios.length > PAGE_SIZE) throw new Error("Scheduled receivable portfolio page exceeded its limit.");
     if (portfolios.length > 0) portfolioCursor = nextPageCursor(portfolios, portfolioCursor);
     for (const portfolio of portfolios) {
       const portfolioId = String(portfolio.id);
-      const leadDays = Number(portfolio.receivable_lead_days ?? 15);
-      if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > 120) {
-        throw new Error(`Invalid receivable lead time for portfolio ${portfolioId}.`);
-      }
-      for (let leaseCursor = null; ; ) {
-        const leases = await store.listLeases(portfolioId, leaseCursor, PAGE_SIZE);
-        if (leases.length === 0) break;
-        if (leases.length > PAGE_SIZE) throw new Error(`Scheduled receivable lease page exceeded its limit for ${portfolioId}.`);
-        leaseCursor = nextPageCursor(leases, leaseCursor);
-        result.leasesExamined += leases.length;
-        const leaseIds = leases.map((row) => String(row.id));
-        const propertyIds = [...new Set(leases.map((row) => String(row.property_id)))];
-        const [properties, assignments, amendments] = await Promise.all([
-          store.listProperties(propertyIds),
-          store.listAssignments(leaseIds),
-          store.listAmendments(leaseIds)
-        ]);
-        const unitIds = [...new Set(assignments.map((row) => String(row.unit_id)))];
-        const units = unitIds.length > 0 ? await store.listUnits(unitIds) : [];
-        const changes = amendments.length > 0 ? await store.listChanges(amendments.map((row) => String(row.id))) : [];
-        const propertyById = new Map(properties.map((row) => [String(row.id), row]));
-        const unitById = new Map(units.map((row) => [String(row.id), row]));
-        const rows = [];
-        for (const lease of leases) {
-          const leaseId = String(lease.id);
-          try {
-            const property = propertyById.get(String(lease.property_id));
-            const propertyDate = property && dateForProperty ? dateForProperty(property) : businessDate;
-            if (!isValidBusinessDate(propertyDate)) {
-              throw new Error(`Invalid business date for property ${String(lease.property_id)}.`);
-            }
-            const leaseAssignments = assignments.filter((row) => row.lease_id === leaseId);
-            const tenantIds = Array.isArray(lease.tenant_ids) ? lease.tenant_ids : [];
-            const coverageDate = String(lease.start_date) > propertyDate ? String(lease.start_date) : propertyDate;
-            const hasCurrentMainAssignment = leaseAssignments.some((row) => {
-              const unit = unitById.get(String(row.unit_id));
-              return unit?.property_id === lease.property_id && unit?.portfolio_id === portfolioId && ["apartment", "studio", "office", "house", "commercial-unit"].includes(String(unit.unit_type)) && String(row.start_date) <= coverageDate && (!row.end_date || String(row.end_date) >= coverageDate);
-            });
-            if (!property || property.portfolio_id !== portfolioId || !hasCurrentMainAssignment || !(lease.billing_tenant_id || tenantIds[0])) {
-              result.incompleteLeaseIds.push(leaseId);
-              continue;
-            }
-            const leaseAmendments = amendments.filter((row) => row.lease_id === leaseId);
-            const amendmentIds = new Set(leaseAmendments.map((row) => row.id));
-            const generated = generateServerScheduleResult({
-              lease,
-              assignments: leaseAssignments,
-              units,
-              amendments: leaseAmendments,
-              changes: changes.filter((row) => amendmentIds.has(row.amendment_id)),
-              currencyCode: String(property.currency_code),
-              leadDays,
-              businessDate: propertyDate,
-              genId
-            });
-            if (generated.unassignedCycleStarts.length > 0) {
-              result.incompleteLeaseIds.push(leaseId);
-              console.error(`Due receivable schedule for lease ${leaseId} has no main unit assignment for cycles: ${generated.unassignedCycleStarts.join(", ")}`);
-              continue;
-            }
-            result.rowsGenerated += generated.receivables.length;
-            rows.push(...generated.receivables.map((item) => toServerReceivableRow(item, portfolioId)));
-          } catch (error) {
-            result.incompleteLeaseIds.push(leaseId);
-            console.error(`Due receivable schedule for lease ${leaseId} failed`, error);
-          }
-        }
-        for (let offset = 0; offset < rows.length; offset += INSERT_BATCH_SIZE) {
-          const batch = rows.slice(offset, offset + INSERT_BATCH_SIZE);
-          const inserted = await store.insert(portfolioId, batch);
-          if (!Number.isInteger(inserted) || inserted < 0 || inserted > batch.length) {
-            throw new Error(`Invalid receivable insertion count for portfolio ${portfolioId}.`);
-          }
-          result.rowsInserted += inserted;
-        }
-        if (leases.length < PAGE_SIZE) break;
+      try {
+        await processPortfolio(portfolio, portfolioId);
+      } catch (error) {
+        firstStoreError ??= error;
+        (result.incompletePortfolioIds ??= []).push(portfolioId);
+        console.error(`Scheduled portfolio ${portfolioId} failed`, error);
       }
     }
     if (portfolios.length < PAGE_SIZE) break;
   }
+  if (firstStoreError && !confirmed) throw firstStoreError;
   return result;
 }
 
@@ -2410,7 +2538,6 @@ function planAmendmentActivation(id, state, options) {
   const dayBefore = priorDay.toISOString().slice(0, 10);
   const changes = getAmendmentChanges(id, workingChanges);
   const leaseAssignments = state.leaseUnitAssignments.filter((item) => item.leaseId === am.leaseId);
-  const validAmount = (value) => (typeof value === "number" || typeof value === "string" && value.trim().length > 0) && Number.isFinite(Number(value)) && Number(value) >= 0;
   const validRecordedBase = (fieldName) => changes.some((change) => change.fieldName === fieldName && validAmount(change.oldValue) && validAmount(change.newValue));
   if (changes.some((change) => change.fieldName === "unitAssignments" || change.fieldName === "unitRentShare") && !validRecordedBase("baseMonthlyRentTotal") && leaseAssignments.some((item) => !validAmount(item.rentShare))) {
     return { ok: false, reason: "Unit rent shares are missing. Set them before changing unit pricing or record the previous and new total rent." };
@@ -2469,7 +2596,7 @@ function planAmendmentActivation(id, state, options) {
       );
     }
   }
-  const previousActives = workingAmendments.filter((a) => a.leaseId === am.leaseId && a.id !== id && a.status === "active").slice().sort((x, y) => x.effectiveDate !== y.effectiveDate ? y.effectiveDate.localeCompare(x.effectiveDate) : y.amendmentNumber - x.amendmentNumber);
+  const previousActives = workingAmendments.filter((a) => a.leaseId === am.leaseId && a.id !== id && a.status === "active").sort((x, y) => compareAmendments(y, x));
   const supersededId = previousActives[0]?.id ?? am.supersedesAmendmentId ?? null;
   const endedIds = new Set(previousActives.map((a) => a.id));
   const nextAmendments = workingAmendments.map((a) => {
@@ -2526,38 +2653,70 @@ function planAmendmentActivation(id, state, options) {
     updatedAt: ts
   };
   const property = state.properties.find((p) => p.id === patched.propertyId);
-  const segmentStart = getRentFormulaSegmentStart(patched, businessDate, nextAmendments, workingChanges);
-  const regeneratedResult = generateLeaseReceivables(patched, {
-    currencyCode: property?.currencyCode ?? "EUR",
-    genId,
-    today: businessDate,
-    leadDays: receivableLeadDays,
-    assignments: termState.leaseUnitAssignments,
-    units: state.units,
-    scheduleStartDate: segmentStart,
-    leaseForCycle: (cycle, dueDate) => leaseForBillingCycle(patched, cycle.startDate, dueDate, termState),
-    openEndedThroughDate: patched.endDate ? void 0 : getOpenEndedReceivableThroughDate(
-      businessDate,
-      patched.rentFormula,
-      segmentStart,
-      receivableLeadDays,
-      patched.dueDayOfMonth
-    )
-  });
-  if (regeneratedResult.unassignedCycleStarts.length) {
-    return {
-      ok: false,
-      reason: `No main unit is assigned for billing cycle ${regeneratedResult.unassignedCycleStarts[0]}. Check the amendment unit dates.`
-    };
+  const linked = new Set(state.allocations.map((allocation) => allocation.receivableItemId));
+  let reconciliation;
+  const catchUpReceivables = [];
+  try {
+    if (rentFormulaChange && eff > lease.startDate) {
+      const previous = generateLeaseReceivables({
+        ...lease,
+        endDate: lease.endDate && lease.endDate < eff ? lease.endDate : dayBefore
+      }, {
+        currencyCode: property?.currencyCode ?? "EUR",
+        genId,
+        today: businessDate,
+        leadDays: 0,
+        history: {
+          assignments: leaseAssignments,
+          units: state.units,
+          amendments: workingAmendments,
+          amendmentChanges: workingChanges
+        }
+      });
+      if (previous.unassignedCycleStarts.length) {
+        return { ok: false, reason: `Missing main unit for prior billing cycle ${previous.unassignedCycleStarts[0]}.` };
+      }
+      const issued = new Map(state.receivableItems.filter((row) => row.leaseId === lease.id && row.origin === "lease-schedule").map((row) => [`${row.itemType}:${row.periodMonth ?? row.dueDate.slice(0, 7)}`, row]));
+      for (const row of previous.receivables) {
+        const existing = issued.get(`${row.itemType}:${row.periodMonth}`);
+        if (!existing) {
+          catchUpReceivables.push(row);
+        } else if (existing.cycleEndDate !== row.cycleEndDate && (existing.cycleEndDate || lease.rentFormula !== 1 || !(previous.segmentStart ?? lease.startDate).endsWith("-01"))) {
+          return { ok: false, reason: `Review existing service coverage for ${row.periodMonth} before changing the formula.` };
+        }
+      }
+    }
+    const regenerated = generateLeaseReceivables(patched, {
+      currencyCode: property?.currencyCode ?? "EUR",
+      genId,
+      today: businessDate,
+      leadDays: receivableLeadDays,
+      history: {
+        assignments: termState.leaseUnitAssignments,
+        units: state.units,
+        amendments: leaseAmendments,
+        amendmentChanges: termState.amendmentChanges
+      },
+      replacement: rentFormulaChange || patched.endDate !== lease.endDate ? { fromDate: eff, existing: state.receivableItems, linked } : void 0
+    });
+    if (regenerated.unassignedCycleStarts.length) {
+      return {
+        ok: false,
+        reason: `No main unit is assigned for billing cycle ${regenerated.unassignedCycleStarts[0]}. Check the amendment unit dates.`
+      };
+    }
+    reconciliation = reconcileActivatedAmendmentReceivables(
+      state.receivableItems,
+      regenerated.receivables,
+      patched.id,
+      eff,
+      linked,
+      regenerated.segmentStart
+    );
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "Unable to validate the billing schedule." };
   }
-  const regenerated = regeneratedResult.receivables;
-  const { nextReceivables, removedReceivables, freshReceivables } = reconcileActivatedAmendmentReceivables(
-    state.receivableItems,
-    regenerated,
-    patched.id,
-    eff,
-    new Set(state.allocations.map((allocation) => allocation.receivableItemId))
-  );
+  const { nextReceivables, removedReceivables, freshReceivables } = reconciliation;
   const oldAssignmentsById = new Map(state.leaseUnitAssignments.filter((a) => a.leaseId === am.leaseId).map((item) => [item.id, item]));
   const changedAssignments = nextAssignments.filter((item) => {
     if (item.leaseId !== am.leaseId) return false;
@@ -2586,11 +2745,12 @@ function planAmendmentActivation(id, state, options) {
     originalLeaseUpdatedAt: lease.updatedAt,
     assignments: nextAssignments,
     amendments: nextAmendments,
-    receivables: nextReceivables,
+    receivables: [...nextReceivables, ...catchUpReceivables],
     tenants: nextTenants,
     changedAssignments,
     changedAmendments,
     removedReceivables,
+    catchUpReceivables,
     freshReceivables,
     changedTenants
   } };
@@ -2673,7 +2833,7 @@ function toAmendmentActivationRpcArgs(id, portfolioId, result) {
       expected_updated_at: expectedUpdatedAt
     })),
     p_removed_receivables: plan.removedReceivables.map((item) => ({ id: item.id, expected_updated_at: item.updatedAt })),
-    p_new_receivables: plan.freshReceivables.map((item) => toRow(item, portfolioId)),
+    p_new_receivables: [...plan.catchUpReceivables, ...plan.freshReceivables].map((item) => toRow(item, portfolioId)),
     p_tenants: plan.changedTenants.map(({ item, expectedUpdatedAt }) => ({
       id: item.id,
       status: item.status,
@@ -2707,16 +2867,17 @@ function isCompleteAmendmentActivationResponse(args, data) {
 async function runDueAmendmentJob(store, businessDate, genId = () => crypto.randomUUID()) {
   if (!isValidBusinessDate(businessDate)) throw new Error("A valid business date is required.");
   const due = await store.listDueAmendments(businessDate);
-  due.sort((a, b) => {
-    const dateOrder = String(a.effective_date).localeCompare(String(b.effective_date));
-    if (dateOrder) return dateOrder;
-    const numberOrder = Number(a.amendment_number) - Number(b.amendment_number);
-    return numberOrder || String(a.id).localeCompare(String(b.id));
+  const orderKey = (row) => ({
+    effectiveDate: String(row.effective_date),
+    amendmentNumber: Number(row.amendment_number),
+    id: String(row.id)
   });
+  due.sort((a, b) => compareAmendments(orderKey(a), orderKey(b)));
   const result = {
     amendmentsExamined: 0,
     activatedAmendments: 0,
-    incompleteAmendmentIds: []
+    incompleteAmendmentIds: [],
+    blockedLeaseIds: []
   };
   const failedLeaseIds = /* @__PURE__ */ new Set();
   for (const amendment of due) {
@@ -2761,6 +2922,7 @@ async function runDueAmendmentJob(store, businessDate, genId = () => crypto.rand
       console.error(`Scheduled amendment ${id} failed`, error);
     }
   }
+  result.blockedLeaseIds = [...failedLeaseIds];
   return result;
 }
 
@@ -2797,6 +2959,10 @@ function isConfiguredScheduledJobSecret(secret) {
 }
 
 // src/lib/serverDocumentCleanup.ts
+function isMissingStorageObject(error) {
+  const status = error.status ?? error.originalError?.status;
+  return status === 404 || status === 400 && (error.code === "NoSuchKey" || error.message === "Object not found");
+}
 function isScopedDocumentFilePath(item) {
   const prefix = `${item.portfolio_id}/${item.lease_id}/${item.document_id}/`;
   if (!item.storage_path.startsWith(prefix)) return false;
@@ -2810,12 +2976,12 @@ function isScopedDocumentFilePath(item) {
 }
 async function removeStorageFileIfPresent(storage, path) {
   const { data: exists, error: existsError } = await storage.exists(path);
-  if (existsError && existsError.status !== 404) throw new Error(existsError.message);
+  if (existsError && !isMissingStorageObject(existsError)) throw new Error(existsError.message);
   if (!exists) return;
   const { error } = await storage.remove([path]);
   if (error) throw new Error(error.message);
   const { data: stillExists, error: verifyError } = await storage.exists(path);
-  if (verifyError && verifyError.status !== 404) throw new Error(verifyError.message);
+  if (verifyError && !isMissingStorageObject(verifyError)) throw new Error(verifyError.message);
   if (stillExists) throw new Error("Storage did not confirm file deletion");
 }
 async function runDocumentFileCleanup(pending, operations) {
