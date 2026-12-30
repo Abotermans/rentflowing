@@ -140,6 +140,126 @@ export type Database = {
           },
         ]
       }
+      asset_values: {
+        Row: {
+          acquired: string | null
+          currency: string
+          effective_date: string
+          equity: number | null
+          id: string
+          notary: number
+          portfolio_id: string
+          property_id: string
+          purchase: number | null
+          registration: number
+          renovation: number
+          unit_id: string | null
+          valuation: number
+        }
+        ComputedFields: never
+        Insert: {
+          acquired?: string | null
+          currency: string
+          effective_date: string
+          equity?: number | null
+          id?: string
+          notary?: number
+          portfolio_id: string
+          property_id: string
+          purchase?: number | null
+          registration?: number
+          renovation?: number
+          unit_id?: string | null
+          valuation: number
+        }
+        Update: {
+          acquired?: string | null
+          currency?: string
+          effective_date?: string
+          equity?: number | null
+          id?: string
+          notary?: number
+          portfolio_id?: string
+          property_id?: string
+          purchase?: number | null
+          registration?: number
+          renovation?: number
+          unit_id?: string | null
+          valuation?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "asset_values_portfolio_id_fkey"
+            columns: ["portfolio_id"]
+            isOneToOne: false
+            referencedRelation: "portfolios"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "asset_values_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "asset_values_unit_id_fkey"
+            columns: ["unit_id"]
+            isOneToOne: false
+            referencedRelation: "units"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      cash_receipt_identifications: {
+        Row: {
+          identified_at: string
+          identified_by: string
+          lease_id: string | null
+          portfolio_id: string
+          prior_property_id: string | null
+          property_id: string | null
+          receipt_id: string
+          tenant_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          identified_at?: string
+          identified_by: string
+          lease_id?: string | null
+          portfolio_id: string
+          prior_property_id?: string | null
+          property_id?: string | null
+          receipt_id: string
+          tenant_id: string
+        }
+        Update: {
+          identified_at?: string
+          identified_by?: string
+          lease_id?: string | null
+          portfolio_id?: string
+          prior_property_id?: string | null
+          property_id?: string | null
+          receipt_id?: string
+          tenant_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "cash_receipt_identifications_portfolio_id_fkey"
+            columns: ["portfolio_id"]
+            isOneToOne: false
+            referencedRelation: "portfolios"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "cash_receipt_identifications_receipt_id_fkey"
+            columns: ["receipt_id"]
+            isOneToOne: true
+            referencedRelation: "cash_receipts"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       cash_receipts: {
         Row: {
           amount_received: number
@@ -264,6 +384,63 @@ export type Database = {
           },
         ]
       }
+      charge_credit_applications: {
+        Row: {
+          amount: number
+          applied_at: string
+          charge_id: string
+          credit_id: string
+          portfolio_id: string
+          reconciliation_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          amount: number
+          applied_at?: string
+          charge_id: string
+          credit_id: string
+          portfolio_id: string
+          reconciliation_id: string
+        }
+        Update: {
+          amount?: number
+          applied_at?: string
+          charge_id?: string
+          credit_id?: string
+          portfolio_id?: string
+          reconciliation_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "charge_credit_applications_charge_id_fkey"
+            columns: ["charge_id"]
+            isOneToOne: false
+            referencedRelation: "receivable_items"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "charge_credit_applications_credit_id_fkey"
+            columns: ["credit_id"]
+            isOneToOne: false
+            referencedRelation: "receivable_items"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "charge_credit_applications_portfolio_id_fkey"
+            columns: ["portfolio_id"]
+            isOneToOne: false
+            referencedRelation: "portfolios"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "charge_credit_applications_reconciliation_id_fkey"
+            columns: ["reconciliation_id"]
+            isOneToOne: false
+            referencedRelation: "charges_reconciliations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       charges_reconciliations: {
         Row: {
           actual_recoverable: number
@@ -275,6 +452,7 @@ export type Database = {
           period_end: string
           period_start: string
           portfolio_id: string
+          provisions_billed: number | null
           provisions_collected: number
           receivable_item_id: string | null
           resolution: string
@@ -291,6 +469,7 @@ export type Database = {
           period_end: string
           period_start: string
           portfolio_id: string
+          provisions_billed?: number | null
           provisions_collected?: number
           receivable_item_id?: string | null
           resolution: string
@@ -306,6 +485,7 @@ export type Database = {
           period_end?: string
           period_start?: string
           portfolio_id?: string
+          provisions_billed?: number | null
           provisions_collected?: number
           receivable_item_id?: string | null
           resolution?: string
@@ -430,6 +610,80 @@ export type Database = {
           },
         ]
       }
+      cost_cash_payments: {
+        Row: {
+          actor: string
+          amount: number
+          cost_entry_id: string
+          created_at: string
+          currency: string
+          due_on: string
+          id: string
+          paid_on: string
+          portfolio_id: string
+          property_id: string
+          property_only_amount: number | null
+          reversed_by: string | null
+          reversed_on: string | null
+          unit_amounts: NonNullable<Json>
+        }
+        ComputedFields: never
+        Insert: {
+          actor?: string
+          amount: number
+          cost_entry_id: string
+          created_at?: string
+          currency: string
+          due_on: string
+          id: string
+          paid_on: string
+          portfolio_id: string
+          property_id: string
+          property_only_amount?: number | null
+          reversed_by?: string | null
+          reversed_on?: string | null
+          unit_amounts: NonNullable<Json>
+        }
+        Update: {
+          actor?: string
+          amount?: number
+          cost_entry_id?: string
+          created_at?: string
+          currency?: string
+          due_on?: string
+          id?: string
+          paid_on?: string
+          portfolio_id?: string
+          property_id?: string
+          property_only_amount?: number | null
+          reversed_by?: string | null
+          reversed_on?: string | null
+          unit_amounts?: NonNullable<Json>
+        }
+        Relationships: [
+          {
+            foreignKeyName: "cost_cash_payments_cost_entry_id_fkey"
+            columns: ["cost_entry_id"]
+            isOneToOne: false
+            referencedRelation: "cost_entries"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "cost_cash_payments_portfolio_id_fkey"
+            columns: ["portfolio_id"]
+            isOneToOne: false
+            referencedRelation: "portfolios"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "cost_cash_payments_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       cost_categories: {
         Row: {
           code: string
@@ -515,8 +769,9 @@ export type Database = {
           unit_id: string | null
           updated_at: string
           vendor_name: string
+          cost_owner_split: Record<string, unknown> | null
         }
-        ComputedFields: never
+        ComputedFields: "cost_owner_split"
         Insert: {
           allocation_rule_id?: string | null
           amortization_end_date?: string | null
@@ -1144,6 +1399,7 @@ export type Database = {
           payer_accounts: NonNullable<Json>
           portfolio_id: string
           pre_notice_end_date: string | null
+          pre_notice_open_ended: boolean | null
           pricing_mode: string | null
           property_id: string
           rent_formula: number
@@ -1209,6 +1465,7 @@ export type Database = {
           payer_accounts?: NonNullable<Json>
           portfolio_id: string
           pre_notice_end_date?: string | null
+          pre_notice_open_ended?: boolean | null
           pricing_mode?: string | null
           property_id: string
           rent_formula?: number
@@ -1273,6 +1530,7 @@ export type Database = {
           payer_accounts?: NonNullable<Json>
           portfolio_id?: string
           pre_notice_end_date?: string | null
+          pre_notice_open_ended?: boolean | null
           pricing_mode?: string | null
           property_id?: string
           rent_formula?: number
@@ -1304,6 +1562,236 @@ export type Database = {
             columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      loan_allocations: {
+        Row: {
+          effective_date: string
+          loan_id: string
+          portfolio_id: string
+          property_id: string
+          unit_id: string | null
+          weight: number
+        }
+        ComputedFields: never
+        Insert: {
+          effective_date: string
+          loan_id: string
+          portfolio_id: string
+          property_id: string
+          unit_id?: string | null
+          weight: number
+        }
+        Update: {
+          effective_date?: string
+          loan_id?: string
+          portfolio_id?: string
+          property_id?: string
+          unit_id?: string | null
+          weight?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "loan_allocations_portfolio_id_loan_id_fkey"
+            columns: ["portfolio_id", "loan_id"]
+            isOneToOne: false
+            referencedRelation: "loans"
+            referencedColumns: ["portfolio_id", "id"]
+          },
+          {
+            foreignKeyName: "loan_allocations_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "loan_allocations_unit_id_fkey"
+            columns: ["unit_id"]
+            isOneToOne: false
+            referencedRelation: "units"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      loan_events: {
+        Row: {
+          actor: string
+          created_at: string
+          details: NonNullable<Json>
+          effective_date: string
+          kind: string
+          loan_id: string
+          portfolio_id: string
+          revision: number
+        }
+        ComputedFields: never
+        Insert: {
+          actor?: string
+          created_at?: string
+          details: NonNullable<Json>
+          effective_date: string
+          kind: string
+          loan_id: string
+          portfolio_id: string
+          revision: number
+        }
+        Update: {
+          actor?: string
+          created_at?: string
+          details?: NonNullable<Json>
+          effective_date?: string
+          kind?: string
+          loan_id?: string
+          portfolio_id?: string
+          revision?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "loan_events_portfolio_id_loan_id_fkey"
+            columns: ["portfolio_id", "loan_id"]
+            isOneToOne: false
+            referencedRelation: "loans"
+            referencedColumns: ["portfolio_id", "id"]
+          },
+        ]
+      }
+      loan_installments: {
+        Row: {
+          due_date: string
+          fees: number
+          insurance: number
+          interest: number
+          loan_id: string
+          portfolio_id: string
+          principal: number
+        }
+        ComputedFields: never
+        Insert: {
+          due_date: string
+          fees: number
+          insurance: number
+          interest: number
+          loan_id: string
+          portfolio_id: string
+          principal: number
+        }
+        Update: {
+          due_date?: string
+          fees?: number
+          insurance?: number
+          interest?: number
+          loan_id?: string
+          portfolio_id?: string
+          principal?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "loan_installments_portfolio_id_loan_id_fkey"
+            columns: ["portfolio_id", "loan_id"]
+            isOneToOne: false
+            referencedRelation: "loans"
+            referencedColumns: ["portfolio_id", "id"]
+          },
+        ]
+      }
+      loan_payments: {
+        Row: {
+          due_date: string
+          fees: number
+          id: string
+          insurance: number
+          interest: number
+          loan_id: string
+          paid_on: string
+          portfolio_id: string
+          principal: number
+          reversed_on: string | null
+        }
+        ComputedFields: never
+        Insert: {
+          due_date: string
+          fees: number
+          id: string
+          insurance: number
+          interest: number
+          loan_id: string
+          paid_on: string
+          portfolio_id: string
+          principal: number
+          reversed_on?: string | null
+        }
+        Update: {
+          due_date?: string
+          fees?: number
+          id?: string
+          insurance?: number
+          interest?: number
+          loan_id?: string
+          paid_on?: string
+          portfolio_id?: string
+          principal?: number
+          reversed_on?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "loan_payments_portfolio_id_loan_id_due_date_fkey"
+            columns: ["portfolio_id", "loan_id", "due_date"]
+            isOneToOne: false
+            referencedRelation: "loan_installments"
+            referencedColumns: ["portfolio_id", "loan_id", "due_date"]
+          },
+        ]
+      }
+      loans: {
+        Row: {
+          currency: string
+          id: string
+          label: string
+          lender: string
+          portfolio_id: string
+          reference: string
+          revision: number
+          status: string
+          terms: NonNullable<Json>
+          tracking: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          currency: string
+          id: string
+          label: string
+          lender: string
+          portfolio_id: string
+          reference: string
+          revision?: number
+          status: string
+          terms: NonNullable<Json>
+          tracking: string
+          updated_at?: string
+        }
+        Update: {
+          currency?: string
+          id?: string
+          label?: string
+          lender?: string
+          portfolio_id?: string
+          reference?: string
+          revision?: number
+          status?: string
+          terms?: NonNullable<Json>
+          tracking?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "loans_portfolio_id_fkey"
+            columns: ["portfolio_id"]
+            isOneToOne: false
+            referencedRelation: "portfolios"
             referencedColumns: ["id"]
           },
         ]
@@ -1811,6 +2299,7 @@ export type Database = {
         Row: {
           allocated_amount: number
           created_at: string
+          credited_amount: number
           currency_code: string
           cycle_end_date: string | null
           cycle_index: number | null
@@ -1837,6 +2326,7 @@ export type Database = {
         Insert: {
           allocated_amount?: number
           created_at?: string
+          credited_amount?: number
           currency_code?: string
           cycle_end_date?: string | null
           cycle_index?: number | null
@@ -1862,6 +2352,7 @@ export type Database = {
         Update: {
           allocated_amount?: number
           created_at?: string
+          credited_amount?: number
           currency_code?: string
           cycle_end_date?: string | null
           cycle_index?: number | null
@@ -2206,6 +2697,20 @@ export type Database = {
           tenants_updated: number
         }[]
       }
+      apply_charge_credits: {
+        Args: { p_lease: string; p_portfolio: string }
+        Returns: undefined
+      }
+      apply_due_lease_schedule: {
+        Args: {
+          p_business_date: string
+          p_expected_updated_at: string
+          p_lease_id: string
+          p_portfolio_id: string
+          p_rows: Json
+        }
+        Returns: Json
+      }
       apply_initial_contract_lease_transition: {
         Args: {
           p_is_signed: boolean
@@ -2216,6 +2721,7 @@ export type Database = {
         }
         Returns: Json
       }
+      asset_value_history: { Args: { p_portfolio: string }; Returns: Json }
       can_delete_lease_document_file: {
         Args: { p_storage_path: string }
         Returns: boolean
@@ -2239,6 +2745,15 @@ export type Database = {
           p_status: string
         }
         Returns: Json
+      }
+      change_loan: {
+        Args: {
+          p_id: string
+          p_input: Json
+          p_portfolio: string
+          p_revision: number
+        }
+        Returns: number
       }
       check_unit_cross_lease_overlap: {
         Args: { p_unit_id: string }
@@ -2353,6 +2868,16 @@ export type Database = {
         }
         Returns: Json
       }
+      cost_cash_history: { Args: { p_portfolio: string }; Returns: Json }
+      cost_owner_split: {
+        Args: {
+          c: Omit<
+            Database["public"]["Tables"]["cost_entries"]["Row"],
+            Database["public"]["Tables"]["cost_entries"]["ComputedFields"]
+          >
+        }
+        Returns: Record<string, unknown>
+      }
       create_charges_reconciliation: {
         Args: { p_receivable?: Json; p_reconciliation: Json }
         Returns: Json
@@ -2424,6 +2949,10 @@ export type Database = {
         }
         Returns: boolean
       }
+      has_portfolio_role_for_lease_upload: {
+        Args: { p_path: string }
+        Returns: boolean
+      }
       insert_due_lease_receivables: {
         Args: { p_portfolio_id: string; p_rows: Json }
         Returns: number
@@ -2431,6 +2960,14 @@ export type Database = {
       is_portfolio_member: {
         Args: { _portfolio_id: string; _user_id: string }
         Returns: boolean
+      }
+      lease_formula_anchor: {
+        Args: { p_as_of: string; p_lease: string }
+        Returns: string
+      }
+      lease_service_start: {
+        Args: { p_due: string; p_end: string; p_lease: string }
+        Returns: string
       }
       list_portfolio_members_for_management: {
         Args: { _portfolio_id: string }
@@ -2441,6 +2978,48 @@ export type Database = {
           role: Database["public"]["Enums"]["portfolio_role"]
           user_id: string
         }[]
+      }
+      loan_file_allowed: {
+        Args: { path: string; writing: boolean }
+        Returns: boolean
+      }
+      loan_ledger: { Args: { p_portfolio: string }; Returns: Json }
+      matches_lease_billing_cycle: {
+        Args: {
+          p_anchor: string
+          p_cycle_end: string
+          p_due: string
+          p_end: string
+          p_months: number
+        }
+        Returns: boolean
+      }
+      portfolio_deletion: {
+        Args: { p_confirm_name?: string; p_portfolio: string }
+        Returns: string
+      }
+      post_cost_payment: {
+        Args: {
+          p_amount: number
+          p_date: string
+          p_due: string
+          p_entry: string
+          p_id: string
+          p_portfolio: string
+          p_reverse: boolean
+        }
+        Returns: string
+      }
+      record_loan_payment: {
+        Args: {
+          p_date: string
+          p_id: string
+          p_lines: Json
+          p_portfolio: string
+          p_reverse: boolean
+          p_revision: number
+        }
+        Returns: number
       }
       save_allocation_rule_with_shares: {
         Args: { p_expected_updated_at?: string; p_rule: Json; p_shares: Json }
@@ -2453,6 +3032,10 @@ export type Database = {
           p_expected_updated_at?: string
         }
         Returns: Json
+      }
+      save_asset_value: {
+        Args: { p_input: Json; p_portfolio: string }
+        Returns: string
       }
       save_cost_entry_with_allocations: {
         Args: {
@@ -2485,6 +3068,15 @@ export type Database = {
           p_tenants: Json
         }
         Returns: Json
+      }
+      save_loan: {
+        Args: {
+          p_id: string
+          p_input: Json
+          p_portfolio: string
+          p_revision: number
+        }
+        Returns: number
       }
       save_property_with_owners: {
         Args: {
