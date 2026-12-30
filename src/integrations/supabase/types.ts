@@ -456,6 +456,7 @@ export type Database = {
           provisions_collected: number
           receivable_item_id: string | null
           resolution: string
+          service_coverage: boolean
           updated_at: string
         }
         ComputedFields: never
@@ -473,6 +474,7 @@ export type Database = {
           provisions_collected?: number
           receivable_item_id?: string | null
           resolution: string
+          service_coverage?: boolean
           updated_at?: string
         }
         Update: {
@@ -489,6 +491,7 @@ export type Database = {
           provisions_collected?: number
           receivable_item_id?: string | null
           resolution?: string
+          service_coverage?: boolean
           updated_at?: string
         }
         Relationships: [
@@ -759,6 +762,7 @@ export type Database = {
           label: string
           legacy_id: string | null
           notes: string
+          owner_basis: Json | null
           portfolio_id: string
           property_id: string
           recognition_mode: string
@@ -770,8 +774,9 @@ export type Database = {
           updated_at: string
           vendor_name: string
           cost_owner_split: Record<string, unknown> | null
+          cost_saved_unit_cents: Json | null
         }
-        ComputedFields: "cost_owner_split"
+        ComputedFields: "cost_owner_split" | "cost_saved_unit_cents"
         Insert: {
           allocation_rule_id?: string | null
           amortization_end_date?: string | null
@@ -789,6 +794,7 @@ export type Database = {
           label?: string
           legacy_id?: string | null
           notes?: string
+          owner_basis?: Json | null
           portfolio_id: string
           property_id: string
           recognition_mode?: string
@@ -817,6 +823,7 @@ export type Database = {
           label?: string
           legacy_id?: string | null
           notes?: string
+          owner_basis?: Json | null
           portfolio_id?: string
           property_id?: string
           recognition_mode?: string
@@ -1619,6 +1626,7 @@ export type Database = {
       loan_events: {
         Row: {
           actor: string
+          commitments_checked: boolean | null
           created_at: string
           details: NonNullable<Json>
           effective_date: string
@@ -1626,10 +1634,12 @@ export type Database = {
           loan_id: string
           portfolio_id: string
           revision: number
+          loan_revision_matches: boolean | null
         }
-        ComputedFields: never
+        ComputedFields: "loan_revision_matches"
         Insert: {
           actor?: string
+          commitments_checked?: boolean | null
           created_at?: string
           details: NonNullable<Json>
           effective_date: string
@@ -1640,6 +1650,7 @@ export type Database = {
         }
         Update: {
           actor?: string
+          commitments_checked?: boolean | null
           created_at?: string
           details?: NonNullable<Json>
           effective_date?: string
@@ -2321,8 +2332,9 @@ export type Database = {
           tenant_id: string | null
           unit_id: string | null
           updated_at: string
+          charge_service_period: unknown
         }
-        ComputedFields: never
+        ComputedFields: "charge_service_period"
         Insert: {
           allocated_amount?: number
           created_at?: string
@@ -2670,6 +2682,19 @@ export type Database = {
     }
     Functions: {
       accept_portfolio_invitation: { Args: { _token: string }; Returns: string }
+      activate_amendment_segment: {
+        Args: {
+          p_amendments: Json
+          p_assignments: Json
+          p_expected_lease_updated_at: string
+          p_lease: Json
+          p_new_receivables: Json
+          p_removed_receivables: Json
+          p_target_amendment_id: string
+          p_tenants: Json
+        }
+        Returns: Json
+      }
       activate_amendment_with_schedule: {
         Args: {
           p_amendments: Json
@@ -2721,10 +2746,45 @@ export type Database = {
         }
         Returns: Json
       }
+      apply_lease_assignment_edit: {
+        Args: {
+          p_assignments: Json
+          p_expected_assignments: Json
+          p_expected_receivables: Json
+          p_expected_updated_at: string
+          p_lease: Json
+          p_new_receivables: Json
+          p_removed_receivables: Json
+          p_schedule_from: string
+          p_tenants: Json
+        }
+        Returns: Json
+      }
+      apply_lease_closure: {
+        Args: {
+          p_expected_updated_at: string
+          p_free_units?: boolean
+          p_lease: Json
+          p_notes?: string
+          p_reason?: string
+          p_vacancy_date: string
+        }
+        Returns: Json
+      }
       asset_value_history: { Args: { p_portfolio: string }; Returns: Json }
       can_delete_lease_document_file: {
         Args: { p_storage_path: string }
         Returns: boolean
+      }
+      capture_cost_owner_basis: {
+        Args: {
+          c: Omit<
+            Database["public"]["Tables"]["cost_entries"]["Row"],
+            Database["public"]["Tables"]["cost_entries"]["ComputedFields"]
+          >
+          historical: boolean
+        }
+        Returns: Json
       }
       change_amendment_status: {
         Args: {
@@ -2754,6 +2814,29 @@ export type Database = {
           p_revision: number
         }
         Returns: number
+      }
+      charge_service_amount: {
+        Args: { amount: number; period: unknown; service: unknown }
+        Returns: number
+      }
+      charge_service_period: {
+        Args: {
+          b: Omit<
+            Database["public"]["Tables"]["receivable_items"]["Row"],
+            Database["public"]["Tables"]["receivable_items"]["ComputedFields"]
+          >
+        }
+        Returns: unknown
+      }
+      charge_settlement_sources: {
+        Args: {
+          currency: string
+          l: Omit<
+            Database["public"]["Tables"]["leases"]["Row"],
+            Database["public"]["Tables"]["leases"]["ComputedFields"]
+          >
+        }
+        Returns: Json
       }
       check_unit_cross_lease_overlap: {
         Args: { p_unit_id: string }
@@ -2878,6 +2961,15 @@ export type Database = {
         }
         Returns: Record<string, unknown>
       }
+      cost_saved_unit_cents: {
+        Args: {
+          c: Omit<
+            Database["public"]["Tables"]["cost_entries"]["Row"],
+            Database["public"]["Tables"]["cost_entries"]["ComputedFields"]
+          >
+        }
+        Returns: Json
+      }
       create_charges_reconciliation: {
         Args: { p_receivable?: Json; p_reconciliation: Json }
         Returns: Json
@@ -2928,6 +3020,17 @@ export type Database = {
           p_portfolio_id: string
         }
         Returns: Json
+      }
+      finalize_lease_service: {
+        Args: {
+          p_catchup?: string[]
+          p_import: boolean
+          p_lease: Omit<
+            Database["public"]["Tables"]["leases"]["Row"],
+            Database["public"]["Tables"]["leases"]["ComputedFields"]
+          >
+        }
+        Returns: undefined
       }
       get_portfolio_invitation: {
         Args: { _token: string }
@@ -2984,6 +3087,15 @@ export type Database = {
         Returns: boolean
       }
       loan_ledger: { Args: { p_portfolio: string }; Returns: Json }
+      loan_revision_matches: {
+        Args: {
+          e: Omit<
+            Database["public"]["Tables"]["loan_events"]["Row"],
+            Database["public"]["Tables"]["loan_events"]["ComputedFields"]
+          >
+        }
+        Returns: boolean
+      }
       matches_lease_billing_cycle: {
         Args: {
           p_anchor: string
