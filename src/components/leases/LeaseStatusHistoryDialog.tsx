@@ -1,4 +1,5 @@
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FormDialogContent as DialogContent } from "@/components/shared/FormDialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { ArrowRight, RefreshCcw } from "lucide-react";
@@ -46,7 +47,7 @@ export function LeaseStatusHistoryDialog({ open, onOpenChange, leaseId, leaseRef
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[860px] max-w-[95vw] max-h-[90vh] overflow-y-auto">
+      <DialogContent className="max-w-4xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-3">
             <span>{t("lease.statusHistory.title")}</span>

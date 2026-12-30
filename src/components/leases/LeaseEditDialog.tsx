@@ -1,3 +1,5 @@
+import { FormField } from "@/components/shared/FormField";
+import { LeaseUnitFields, type UnitRow } from "./LeaseUnitFields";
 import { useState, useMemo, useEffect, useCallback } from "react";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useAppData } from "@/context/AppContext";
@@ -5,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
-import { AlertTriangle, Plus, X as XIcon, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -24,19 +26,13 @@ import { StatusBadge } from "@/components/shared/StatusBadge";
 import { DateInput } from "@/components/shared/DateInput";
 import { Switch } from "@/components/ui/switch";
 import { getAllRentTiers, getMonthlyRentForMonths } from "@/lib/rentTiers";
-import { formatCurrency as fmtCurrency, getCurrencySymbol } from "@/lib/formatters";
+import { getCurrencySymbol } from "@/lib/formatters";
 import { parseNoticeText, serializeNotice, type NoticeUnit } from "@/lib/noticePeriod";
 import { validateDateOrder } from "@/lib/dateValidation";
+import { leaseDepositInput, leaseTenantFields } from "@/lib/leaseInputs";
 
 type LeaseFormData = Omit<Lease, "id" | "createdAt" | "updatedAt">;
 
-type UnitRow = {
-  unitId: string;
-  rentShare: number;
-  chargesShare: number;
-  startDate: string;
-  endDate: string | null;
-};
 
 export interface LeaseEditDialogProps {
   lease: Lease;
@@ -63,12 +59,15 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
     return rest;
   });
   const [unitRows, setUnitRows] = useState<UnitRow[]>([]);
+  const [depositText, setDepositText] = useState("");
+  const deposit = leaseDepositInput(depositText);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (open) {
       const { id, createdAt, updatedAt, ...rest } = lease;
       setForm(rest);
+      setDepositText(String(lease.depositOrGuaranteeAmount ?? ""));
       const today = propertyBusinessDateISO(properties.find(property => property.id === lease.propertyId));
       const all = getLeaseAssignments(lease.id)
         .filter(a => !a.endDate || a.endDate >= today)
@@ -79,7 +78,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
           rentShare: a.rentShare ?? 0,
           chargesShare: a.chargesShare ?? 0,
           startDate: a.startDate ?? lease.startDate ?? "",
-          endDate: a.endDate ?? lease.endDate ?? null,
+          endDate: a.endDate || lease.endDate || null,
         };
       });
       if (!rows.some(isMainRow) && lease.unitId) {
@@ -88,7 +87,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
           rentShare: lease.monthlyRent,
           chargesShare: lease.monthlyCharges,
           startDate: lease.startDate ?? "",
-          endDate: lease.endDate ?? null,
+          endDate: lease.endDate || null,
         });
       }
       setUnitRows(rows);
@@ -210,8 +209,8 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
       ...form,
       startDate: derivedStart,
       endDate: derivedEnd,
-      tenantIds: [form.primaryTenantId, ...form.coTenantIds].filter(Boolean),
-      billingTenantId: form.billingTenantId || form.primaryTenantId,
+      ...leaseTenantFields(form),
+      depositOrGuaranteeAmount: deposit.amount,
       unitId: primaryRow?.unitId ?? form.unitId,
       monthlyRent: computedTotalRent,
       monthlyCharges: form.pricingMode === "all-inclusive" ? 0 : computedTotalCharges,
@@ -241,6 +240,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
   };
 
   const handleSave = () => {
+    if (deposit.error) return;
     if (form.lifecycleStage !== lease.lifecycleStage) {
       toast({ title: t("common.validationError"), description: "Change lease status using the dedicated action on the lease page.", variant: "destructive" });
       return;
@@ -339,17 +339,15 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
             <DialogTitle>{t("leases.edit")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 mt-6">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("leases.leaseReference")} *</Label>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.leaseReference")} required>
                 <Input
                   value={form.leaseReference}
                   onChange={e => setForm(f => ({ ...f, leaseReference: e.target.value }))}
                   placeholder="e.g. BAIL-PAR-003"
                 />
-              </div>
-              <div>
-                <Label>{t("leases.property")} *</Label>
+              </FormField>
+              <FormField label={t("leases.property")} required>
                 <Select
                   value={form.propertyId}
                   disabled
@@ -357,7 +355,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                   <SelectTrigger><SelectValue placeholder={t("leases.selectProperty")} /></SelectTrigger>
                   <SelectContent>{properties.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
                 </Select>
-              </div>
+              </FormField>
             </div>
 
             <div className="space-y-2">
@@ -367,7 +365,6 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8"
                   disabled={!form.propertyId}
                   onClick={addUnitRow}
                 >
@@ -377,110 +374,15 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               {unitRows.length === 0 ? (
                 <p className="text-xs text-muted-foreground italic px-3 py-4 text-center">{t("leases.units.empty")}</p>
               ) : (
-                <Table className="w-full [&_th]:px-2 [&_td]:px-2">
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="h-9 w-auto">{t("leases.col.unit")}</TableHead>
-                      <TableHead className="h-9 w-auto">{t("leases.col.start")}</TableHead>
-                      <TableHead className="h-9 w-auto">{t("leases.col.end")}</TableHead>
-                      <TableHead className="h-9 w-auto text-right">{t("leases.monthlyRent")}</TableHead>
-                      {!allInclusive && (
-                        <TableHead className="h-9 w-auto text-right">{t("leases.monthlyCharges")}</TableHead>
-                      )}
-                      <TableHead className="h-9 w-auto text-right">{t("leases.units.total")}</TableHead>
-                      <TableHead className="h-9 w-[40px]" />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {unitRows.map((row, idx) => {
-                      const usedIds = new Set<string>(unitRows.filter((_, i) => i !== idx).map(x => x.unitId).filter(Boolean));
-                      const options = formUnits.filter(u => !usedIds.has(u.id));
-                      const rowTotal = (row.rentShare ?? 0) + (allInclusive ? 0 : (row.chargesShare ?? 0));
-                      return (
-                        <TableRow key={idx}>
-                          <TableCell className="py-1.5">
-                            <Select value={row.unitId} onValueChange={v => updateUnitRow(idx, { unitId: v })}>
-                              <SelectTrigger className="h-8 w-full min-w-[140px]"><SelectValue placeholder={t("leases.selectUnit")} /></SelectTrigger>
-                              <SelectContent>
-                                {options.map(u => (
-                                  <SelectItem key={u.id} value={u.id}>
-                                    {u.unitCode} — {u.unitLabel}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <DateInput
-                              value={row.startDate}
-                              max={row.endDate ?? undefined}
-                              onChange={value => updateUnitRow(idx, { startDate: value })}
-                              className="h-8 w-[140px]"
-                            />
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <DateInput
-                              value={row.endDate ?? ""}
-                              min={row.startDate || undefined}
-                              onChange={value => updateUnitRow(idx, { endDate: value || null })}
-                              className="h-8 w-[140px]"
-                            />
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <div className="flex items-center gap-1 justify-end">
-                              <Input
-                                type="number" min={0}
-                                value={row.rentShare}
-                                onChange={ev => updateUnitRow(idx, { rentShare: Number(ev.target.value) || 0 })}
-                                className="h-8 w-[90px] text-right"
-                              />
-                              <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                            </div>
-                          </TableCell>
-                          {!allInclusive && (
-                            <TableCell className="py-1.5">
-                              <div className="flex items-center gap-1 justify-end">
-                                <Input
-                                  type="number" min={0}
-                                  value={row.chargesShare}
-                                  onChange={ev => updateUnitRow(idx, { chargesShare: Number(ev.target.value) || 0 })}
-                                  className="h-8 w-[90px] text-right"
-                                />
-                                <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                              </div>
-                            </TableCell>
-                          )}
-                          <TableCell className="py-1.5 text-right font-medium">
-                            {fmtCurrency(rowTotal, selectedProperty?.currencyCode, selectedProperty?.locale)}
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeUnitRow(idx)}>
-                              <XIcon className="h-3.5 w-3.5" />
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                    <TableRow className="bg-muted/30 font-medium">
-                      <TableCell colSpan={3} className="py-2 text-xs uppercase tracking-wide text-muted-foreground">
-                        {t("leases.units.grandTotal")}
-                      </TableCell>
-                      <TableCell className="py-2 text-right">{fmtCurrency(totalRent, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      {!allInclusive && (
-                        <TableCell className="py-2 text-right">{fmtCurrency(totalCharges, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      )}
-                      <TableCell className="py-2 text-right">{fmtCurrency(totalRent + (allInclusive ? 0 : totalCharges), selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      <TableCell className="py-2" />
-                    </TableRow>
-                  </TableBody>
-                </Table>
+              <LeaseUnitFields rows={unitRows} units={formUnits} property={selectedProperty}
+                allInclusive={allInclusive} onUpdate={updateUnitRow} onRemove={removeUnitRow} />
               )}
               {unitDateConflictMessages.length > 0 && (
                 <div className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2">
                   <div className="flex items-start gap-2 text-xs text-destructive">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <div>
-                      <p className="font-medium">Unit dates and pricing</p>
+                      <p className="font-medium">{t("leases.unitChecks")}</p>
                       <ul className="mt-1 list-disc space-y-0.5 pl-4">
                         {unitDateConflictMessages.map(message => (
                           <li key={message}>{message}</li>
@@ -492,7 +394,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <Label className="mb-2 flex h-5 items-center">{t("leases.formula")} *</Label>
                 <Select
@@ -525,7 +427,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                     }));
                   }}
                 >
-                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {commonTiers.length === 0 && (
                       <SelectItem value="1" disabled>{t("leases.formula.notAvailable")}</SelectItem>
@@ -543,13 +445,12 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                   <p className="text-xs text-muted-foreground mt-1">{t("leases.formula.requiresCommonTiers")}</p>
                 )}
               </div>
-              <div>
-                <Label>{t("leases.dueDay")} *</Label>
+              <FormField label={t("leases.dueDay")} required>
                 <Input type="number" min={1} max={28} value={form.dueDayOfMonth} onChange={e => setForm(f => ({ ...f, dueDayOfMonth: Number(e.target.value) || 1 }))} />
-              </div>
+              </FormField>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <Label>{t("leases.tenant")} *</Label>
                 {(() => {
@@ -592,13 +493,13 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                                       {isPrimary ? (
                                         <span className="text-xs px-2 py-0.5 rounded bg-primary/10 text-primary">{t("leases.primaryTenant")}</span>
                                       ) : (
-                                        <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => makePrimary(id)}>
+                                        <Button type="button" variant="ghost" size="sm" onClick={() => makePrimary(id)}>
                                           {t("leases.primaryTenant")}
                                         </Button>
                                       )}
                                     </TableCell>
                                     <TableCell className="py-1.5 w-10 text-right">
-                                      <Button type="button" variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeTenant(id)}>
+                                      <Button type="button" variant="ghost" size="icon" onClick={() => removeTenant(id)}>
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </Button>
                                     </TableCell>
@@ -630,28 +531,25 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                 <div className="flex h-10 items-center"><StatusBadge status={lease.lifecycleStage} /></div>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div><Label>{t("leases.signedDate")}</Label><DateInput value={form.signedDate ?? ""} onChange={value => setForm(f => ({ ...f, signedDate: value || null }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.signedDate")}><DateInput value={form.signedDate ?? ""} onChange={value => setForm(f => ({ ...f, signedDate: value || null }))} /></FormField>
             </div>
-            <div>
-              <Label>{t("leases.dueDay")} *</Label>
+            <FormField label={t("leases.dueDay")} required>
               <Input type="number" min={1} max={28} value={form.dueDayOfMonth} onChange={e => setForm(f => ({ ...f, dueDayOfMonth: Number(e.target.value) || 1 }))} />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("leases.deposit")}</Label>
+            </FormField>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.deposit")} error={deposit.error && t(deposit.error)}>
                 <div className="flex items-center gap-1">
                   <Input
-                    type="number"
-                    min={0}
-                    value={form.depositOrGuaranteeAmount ?? ""}
-                    onChange={e => setForm(f => ({ ...f, depositOrGuaranteeAmount: e.target.value ? Number(e.target.value) : null }))}
+                    inputMode="decimal"
+                    value={depositText}
+                    onChange={e => setDepositText(e.target.value)}
                   />
                   <span className="text-xs text-muted-foreground">
                     {selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}
                   </span>
                 </div>
-              </div>
+              </FormField>
               <div>
                 <Label>{t("leases.noticePeriod")}</Label>
                 {(() => {
@@ -669,7 +567,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                         onChange={e => setNotice(e.target.value, parsed.unit)}
                       />
                       <Select value={parsed.unit} onValueChange={v => setNotice(parsed.value, v as NoticeUnit)}>
-                        <SelectTrigger className="flex-1"><SelectValue /></SelectTrigger>
+                        <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="days">{t("amendments.noticeUnit.days")}</SelectItem>
                           <SelectItem value="weeks">{t("amendments.noticeUnit.weeks")}</SelectItem>
@@ -735,24 +633,19 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               </div>
               {form.indexationEnabled && (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div>
-                    <Label>{t("leaseIndexation.baseDate")}</Label>
+                  <FormField label={t("leaseIndexation.baseDate")}>
                     <DateInput value={form.indexationBaseDate ?? ""} onChange={value => setForm(f => ({ ...f, indexationBaseDate: value || null }))} />
-                  </div>
-                  <div>
-                    <Label>{t("leaseIndexation.baseIndex")}</Label>
+                  </FormField>
+                  <FormField label={t("leaseIndexation.baseIndex")}>
                     <Input type="number" min={0} step="0.0001" value={form.indexationBaseIndex ?? ""} onChange={e => setForm(f => ({ ...f, indexationBaseIndex: e.target.value ? Number(e.target.value) : null }))} />
-                  </div>
-                  <div>
-                    <Label>{t("leaseIndexation.currentIndex")}</Label>
+                  </FormField>
+                  <FormField label={t("leaseIndexation.currentIndex")}>
                     <Input type="number" min={0} step="0.0001" value={form.indexationCurrentIndex ?? ""} onChange={e => setForm(f => ({ ...f, indexationCurrentIndex: e.target.value ? Number(e.target.value) : null }))} />
-                  </div>
-                  <div>
-                    <Label>{t("leaseIndexation.cap")}</Label>
+                  </FormField>
+                  <FormField label={t("leaseIndexation.cap")}>
                     <Input type="number" min={0} step="0.01" value={form.indexationCapPercent ?? ""} onChange={e => setForm(f => ({ ...f, indexationCapPercent: e.target.value ? Number(e.target.value) : null }))} />
-                  </div>
-                  <div>
-                    <Label>{t("leaseIndexation.rounding")}</Label>
+                  </FormField>
+                  <FormField label={t("leaseIndexation.rounding")}>
                     <Select value={form.indexationRoundingMode ?? "nearest-cent"} onValueChange={value => setForm(f => ({ ...f, indexationRoundingMode: value as Lease["indexationRoundingMode"] }))}>
                       <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
@@ -761,7 +654,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                         <SelectItem value="none">{t("leaseIndexation.noMonthlyRounding")}</SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
+                  </FormField>
                   <div className="md:col-span-3">
                     <Label>{t("leaseIndexation.regulatoryNotes")}</Label>
                     <Textarea value={form.indexationNotes ?? ""} onChange={e => setForm(f => ({ ...f, indexationNotes: e.target.value }))} rows={2} />
@@ -770,7 +663,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               )}
             </div>
 
-            <div><Label>{t("common.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>

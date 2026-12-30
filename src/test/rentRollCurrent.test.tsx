@@ -75,6 +75,21 @@ describe("current rent roll", () => {
     exportMock.exportToCSV.mockReset();
   });
 
+  it("exports every active unit code and includes the lease total once", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-05T12:00:00Z"));
+    mock.leases = [lease("MULTI", "active", "2026-01-01", "2027-01-01", 1000)];
+    mock.assignments = ["APT", "PARK"].map(unitCode => ({
+      leaseId: "MULTI", unit: { id: unitCode, unitCode },
+    }));
+    render(<MemoryRouter><Reports /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("button", { name: "Export CSV" }));
+    const rows = exportMock.exportToCSV.mock.lastCall?.[2];
+    expect(rows).toHaveLength(1);
+    expect(rows[0][2]).toBe("APT, PARK");
+    expect(rows[0][6]).toMatch(/1\s000\s€/);
+  });
+
   it("totals only current leases with an assigned unit", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-05T12:00:00Z"));
@@ -209,7 +224,9 @@ describe("current rent roll", () => {
     expect(screen.getByText("Total Outstanding").parentElement).toHaveTextContent(/60\s€/);
     const row = within(screen.getByRole("tabpanel", { name: "Overdue" }))
       .getByRole("row", { name: /Marie Martin/ });
-    expect(row).toHaveTextContent(/40\s€60\s€/);
+    const cells = within(row).getAllByRole("cell");
+    expect(cells[3]).toHaveTextContent(/40\s€$/);
+    expect(cells[4]).toHaveTextContent(/60\s€$/);
   });
 
   it("renders French report labels and exports French column headings", () => {
@@ -243,7 +260,7 @@ describe("current rent roll", () => {
       "Bail", "Locataire", "Bien", "Type", "Attendu", "Reçu", "Statut",
     ], expect.any(Array));
     expect(exportMock.exportToCSV.mock.lastCall?.[2][0][3]).toBe("Dépôt de garantie");
-    expect(exportMock.exportToCSV.mock.lastCall?.[2][0][6]).toBe("Actif");
+    expect(exportMock.exportToCSV.mock.lastCall?.[2][0][6]).toBe("Déposé");
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Maintenance" }), { button: 0 });
     expect(screen.getAllByText("Tickets ouverts")).toHaveLength(2);
   });

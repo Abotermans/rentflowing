@@ -164,15 +164,22 @@ export function isReceivableAllocatable(item: Pick<ReceivableItem, "outstandingA
 export function autoAllocate(
   receipt: CashReceipt,
   openReceivables: ReceivableItem[],
-  today?: string
+  today?: string,
+  targetId?: string,
 ): AutoAllocateResult {
   const todayStr = today ?? localTodayISO();
   const allocationDate = todayStr;
 
-  // Sort receivables by allocation priority
+  // Quick Pay reserves its selected item; every other cent follows the
+  // usual priority, without spreading a targeted payment by property alone.
   const sorted = [...openReceivables]
     .filter(r => isReceivableAllocatable(r) && receiptMatchesReceivable(receipt, r))
-    .sort((a, b) => compareAllocationPriority(a, b, todayStr));
+    .filter(r => !targetId || r.id === targetId || receipt.leaseId || receipt.tenantId)
+    .sort((a, b) => Number(b.id === targetId) - Number(a.id === targetId)
+      || compareAllocationPriority(a, b, todayStr));
+  if (targetId && sorted[0]?.id !== targetId) {
+    throw new Error("The selected receivable is not available for this payment.");
+  }
 
   let remainingCents = Math.round(receipt.unmatchedAmount * 100);
   const allocations: Omit<ReceiptAllocation, "id" | "createdAt" | "updatedAt">[] = [];
@@ -197,7 +204,7 @@ export function autoAllocate(
       cashReceiptId: receipt.id,
       receivableItemId: item.id,
       allocatedAmount: allocatedCents / 100,
-      allocationType: "automatic",
+      allocationType: item.id === targetId ? "manual" : "automatic",
       allocationDate,
       notes: "",
     });

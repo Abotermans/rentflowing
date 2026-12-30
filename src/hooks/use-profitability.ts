@@ -18,7 +18,8 @@ function useInputs(): ProfitabilityInputs {
     allocations: ctx.allocations,
     costEntries: ctx.costEntries,
     costAllocations: ctx.costAllocationResults,
-  }), [ctx.units, ctx.leases, ctx.leaseUnitAssignments, ctx.amendments, ctx.amendmentChanges, ctx.receivableItems, ctx.cashReceipts, ctx.allocations, ctx.costEntries, ctx.costAllocationResults]);
+    allocationRules: ctx.allocationRules,
+  }), [ctx.units, ctx.leases, ctx.leaseUnitAssignments, ctx.amendments, ctx.amendmentChanges, ctx.receivableItems, ctx.cashReceipts, ctx.allocations, ctx.costEntries, ctx.costAllocationResults, ctx.allocationRules]);
 }
 
 export function usePropertyProfitability(propertyId: string, period?: Period) {

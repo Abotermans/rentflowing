@@ -1,14 +1,17 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState } from "react";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { EmptyState } from "@/components/shared/EmptyState";
-import { HardHat, Plus, Search, Pencil, Trash2 } from "lucide-react";
+import { HardHat, Pencil, Trash2 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/shared/FormField";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -85,8 +88,7 @@ export default function Vendors() {
   };
 
   const filtered = vendors.filter(v => {
-    const q = search.toLowerCase();
-    const matchSearch = !q || v.vendorName.toLowerCase().includes(q) || v.tradeCategory.toLowerCase().includes(q) || v.contactName.toLowerCase().includes(q);
+    const matchSearch = matchesRecord(search, v.vendorName, v.tradeCategory, v.contactName, v.email, v.phone);
     const matchStatus = filterStatus.length === 0 || filterStatus.includes(v.status);
     return matchSearch && matchStatus;
   });
@@ -106,44 +108,38 @@ export default function Vendors() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("vendors.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder="Search" value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("vendors.add")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("vendors.title")}
+        search={search} onSearch={setSearch} placeholder={t("vendors.searchPlaceholder")}
+        action={t("vendors.add")} onAdd={canWrite ? openAdd : undefined} />
 
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
           <MultiSelectFilter
-            label="Status"
+            label={t("vendors.status")}
             icon={CircleCheck}
             values={filterStatus}
             onChange={setFilterStatus}
             options={[
-              { value: "active", label: "Active", icon: VENDOR_STATUS_ICONS.active },
-              { value: "inactive", label: "Inactive", icon: VENDOR_STATUS_ICONS.inactive },
+              { value: "active", label: t("status.active"), icon: VENDOR_STATUS_ICONS.active },
+              { value: "inactive", label: t("status.inactive"), icon: VENDOR_STATUS_ICONS.inactive },
             ]}
           />
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("vendors.title").toLowerCase()}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "reports.vendor" : "vendors.title").toLowerCase()}
         </span>
       </div>
 
       {vendors.length === 0 ? (
         <EmptyState icon={HardHat} title={t("vendors.empty")} description={t("vendors.emptyDesc")} actionLabel={canWrite ? t("vendors.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterStatus([]);
+        }} />
       ) : (
         <Card>
-          <Table>
+          <RecordTable summary={["name", "status", "trade", "phone"]}>
             <TableHeader>
               <TableRow>
                 <SortableTableHead sortKey="name" sort={sort} onSort={toggle}>{t("vendors.vendorName")}</SortableTableHead>
@@ -166,7 +162,7 @@ export default function Vendors() {
                   <TableCell><StatusBadge status={v.status} /></TableCell>
                   {canWrite && <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
-                      <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${v.vendorName}`} title={`Edit ${v.vendorName}`} onClick={e => { e.stopPropagation(); openEdit(v); }}><Pencil className="h-3.5 w-3.5" /></Button>
+                      <Button variant="ghost" size="icon" aria-label={`Edit ${v.vendorName}`} title={`Edit ${v.vendorName}`} onClick={e => { e.stopPropagation(); openEdit(v); }}><Pencil className="h-3.5 w-3.5" /></Button>
                       <DeleteDialog
                         entityType="vendor"
                         entityId={v.id}
@@ -177,53 +173,53 @@ export default function Vendors() {
                         cancelLabel={t("action.cancel")}
                         confirmLabel={t("action.delete")}
                         pendingLabel={t("action.deleting")}
-                        trigger={<Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" aria-label={`${t("action.delete")} ${v.vendorName}`} title={`${t("action.delete")} ${v.vendorName}`} onClick={e => e.stopPropagation()}><Trash2 className="h-3.5 w-3.5" /></Button>}
+                        trigger={<Button variant="ghost" size="icon" className="text-destructive" aria-label={`${t("action.delete")} ${v.vendorName}`} title={`${t("action.delete")} ${v.vendorName}`} onClick={e => e.stopPropagation()}><Trash2 className="h-3.5 w-3.5" /></Button>}
                       />
                     </div>
                   </TableCell>}
                 </TableRow>
               ))}
             </TableBody>
-          </Table>
+          </RecordTable>
           <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </Card>
       )}
 
       <Dialog open={canWrite && sheetOpen} onOpenChange={setSheetOpen}>
         <DialogContent>
-          <DialogHeader><DialogTitle>{editing ? "Edit Vendor" : "Add Vendor"}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>{editing ? t("vendors.edit") : t("vendors.add")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-6">
-            <FormField label="Vendor Name" required error={errors.vendorName}>
+            <FormField label={t("vendors.vendorName")} required error={errors.vendorName}>
               <Input value={form.vendorName} aria-invalid={!!errors.vendorName} onChange={e => setForm(f => ({ ...f, vendorName: e.target.value }))} />
             </FormField>
-            <div><Label>Trade Category</Label>
+            <FormField label={t("vendors.tradeCategory")}>
               <Select value={form.tradeCategory} onValueChange={v => setForm(f => ({ ...f, tradeCategory: v }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{TRADE_CATEGORIES.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>Contact Name</Label><Input value={form.contactName} onChange={e => setForm(f => ({ ...f, contactName: e.target.value }))} /></div>
-            <div className="grid grid-cols-2 gap-4">
-              <FormField label="Email" error={errors.email}>
+            </FormField>
+            <FormField label={t("vendors.contactName")}><Input value={form.contactName} onChange={e => setForm(f => ({ ...f, contactName: e.target.value }))} /></FormField>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("vendors.email")} error={errors.email}>
                 <Input type="email" value={form.email} aria-invalid={!!errors.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} />
               </FormField>
-              <div><Label>Phone</Label><Input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} /></div>
+              <FormField label={t("vendors.phone")}><Input type="tel" value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} /></FormField>
             </div>
-            <div><Label>Address</Label><Input value={form.address} onChange={e => setForm(f => ({ ...f, address: e.target.value }))} /></div>
-            <div><Label>Status</Label>
+            <FormField label={t("vendors.address")}><Input value={form.address} onChange={e => setForm(f => ({ ...f, address: e.target.value }))} /></FormField>
+            <FormField label={t("vendors.status")}>
               <Select value={form.status} onValueChange={v => setForm(f => ({ ...f, status: v as VendorStatus }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="active">Active</SelectItem>
-                  <SelectItem value="inactive">Inactive</SelectItem>
+                  <SelectItem value="active"><StatusBadge status="active" /></SelectItem>
+                  <SelectItem value="inactive"><StatusBadge status="inactive" /></SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-            <div><Label>Notes</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            </FormField>
+            <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setSheetOpen(false)}>Cancel</Button>
-            <Button onClick={handleSave}>{editing ? "Save" : "Add Vendor"}</Button>
+            <Button variant="outline" onClick={() => setSheetOpen(false)}>{t("action.cancel")}</Button>
+            <Button onClick={handleSave}>{editing ? t("action.save") : t("vendors.add")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

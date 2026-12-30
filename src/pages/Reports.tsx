@@ -1,3 +1,4 @@
+import { hasGuaranteeIssue } from "@/lib/portfolioFollowUp";
 import { useState, useMemo } from "react";
 import { calendarDaysBetweenISO } from "@/lib/calendarToday";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
@@ -13,8 +14,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { Link } from "react-router-dom";
+import { GuaranteeStatusBadge } from "@/components/shared/GuaranteeStatusBadge";
+import { GUARANTEE_DISPLAY } from "@/lib/guaranteeStatus";
+import { Link, useSearchParams } from "react-router-dom";
 import { formatCurrency, formatDate } from "@/lib/formatters";
+import {CashReport} from "@/components/loans/CashReport";
+import { DebtReport } from "@/components/loans/DebtReport";
 import { exportToCSV } from "@/lib/exportCsv";
 import { getTenantFullName, getLeaseStatus, isAncillaryUnitType, type GuaranteeStatus, type GuaranteeType, type LeaseStatus, type UnitStatus, type UnitType } from "@/types";
 import { MAINTENANCE_CATEGORY_KEYS, MAINTENANCE_PRIORITY_KEYS, MAINTENANCE_STATUS_KEYS } from "@/types/maintenance";
@@ -22,9 +27,8 @@ import type { MaintenanceCategory, MaintenancePriority, MaintenanceStatus } from
 import type { TranslationKey } from "@/i18n/translations";
 import { AlertTriangle, Download, Printer, BarChart3 } from "lucide-react";
 import { formatMoneyGroups, sumMoneyByCurrency } from "@/lib/money";
-import { getCurrentUnitRentShares, getIndexedMonthlyRent } from "@/lib/leaseIndexation";
-import { hasContractualCharges } from "@/lib/leasePricing";
-import { isReceivableOutstanding } from "@/types/receivables";
+import { displayedMonthlyPricing } from "@/lib/leaseBillingDisplay";
+import { overdueAccounts } from "@/lib/receivableBalances";
 
 const unitTypeKeys: Record<UnitType, TranslationKey> = {
   apartment: "units.apartment", studio: "units.studio", office: "units.office",
@@ -38,8 +42,9 @@ const guaranteeTypeKeys: Record<GuaranteeType, TranslationKey> = {
   "corporate-guarantee": "guarantee.type.corporateGuarantee",
 };
 const guaranteeStatusKeys: Record<GuaranteeStatus | "none", TranslationKey> = {
-  pending: "status.pending", incomplete: "status.incomplete", active: "status.active",
-  released: "status.released", "partially-retained": "status.partiallyRetained",
+  pending: GUARANTEE_DISPLAY.pending.labelKey, incomplete: GUARANTEE_DISPLAY.incomplete.labelKey,
+  active: GUARANTEE_DISPLAY.active.labelKey, released: GUARANTEE_DISPLAY.released.labelKey,
+  "partially-retained": GUARANTEE_DISPLAY["partially-retained"].labelKey,
   none: "status.none",
 };
 const unitStatusKeys: Record<UnitStatus, TranslationKey> = {
@@ -71,7 +76,7 @@ function ReportToolbar({ count, onExport, singular, plural }: {
 }) {
   const { t } = useSettings();
   return (
-    <div className="flex items-center justify-between print:hidden">
+    <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
       <p className="text-sm text-muted-foreground">{count} {t(count === 1 ? singular : plural)}</p>
       <div className="flex gap-2">
         <Button variant="outline" size="sm" onClick={onExport}><Download className="h-3.5 w-3.5 mr-1" />{t("action.export")}</Button>
@@ -89,7 +94,7 @@ function PropertyFilter({ value, onChange, properties }: { value: string; onChan
   const { t } = useSettings();
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className="w-[180px] h-9 text-sm"><SelectValue placeholder={t("filter.allProperties")} /></SelectTrigger>
+      <SelectTrigger><SelectValue placeholder={t("filter.allProperties")} /></SelectTrigger>
       <SelectContent>
         <SelectItem value="all">{t("filter.allProperties")}</SelectItem>
         {properties.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
@@ -100,7 +105,8 @@ function PropertyFilter({ value, onChange, properties }: { value: string; onChan
 
 // ─── Rent Roll ───
 function RentRollReport() {
-  const { leases, properties, tenants, getGuaranteeByLease, getLeaseAssignedUnits } = useAppData();
+  const app = useAppData();
+  const { leases, properties, tenants, getGuaranteeByLease, getLeaseAssignedUnits } = app;
   const { t } = useSettings();
   const now = useBusinessNow();
   const [propFilter, setPropFilter] = useState("all");
@@ -121,24 +127,24 @@ function RentRollReport() {
       const unit = assignedUnits[0].unit;
       const tenant = tenants.find(t => t.id === l.primaryTenantId);
       const guarantee = getGuaranteeByLease(l.id);
-      const currentRent = getIndexedMonthlyRent(l, onDate);
-      const contractualCharges = hasContractualCharges(l) ? l.monthlyCharges : 0;
-      const total = currentRent + contractualCharges;
+      const { rent: currentRent, charges: contractualCharges, total } = displayedMonthlyPricing(l, onDate, app);
       const additionalUnitCount = assignedUnits.length - 1;
-      return [{ l, prop, unit, tenant, guarantee, currentRent, contractualCharges, total, additionalUnitCount }];
+      const unitCodes = assignedUnits.map(({ unit }) => unit.unitCode).join(", ");
+      return [{ l, prop, unit, unitCodes, tenant, guarantee, currentRent, contractualCharges, total, additionalUnitCount }];
     });
     return { data, missingAssignmentLeases };
-  }, [leases, properties, tenants, getGuaranteeByLease, getLeaseAssignedUnits, propFilter, now]);
+  }, [app, leases, properties, tenants, getGuaranteeByLease, getLeaseAssignedUnits, propFilter, now]);
 
-  const rentGroups = sumMoneyByCurrency(data.map(d => ({ amount: d.currentRent, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale })));
+  const missingIndex = data.some(d => d.currentRent === null);
+  const rentGroups = sumMoneyByCurrency(data.flatMap(d => d.currentRent === null ? [] : [{ amount: d.currentRent, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale }]));
   const chargesGroups = sumMoneyByCurrency(data.map(d => ({ amount: d.contractualCharges, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale })));
-  const incomeGroups = sumMoneyByCurrency(data.map(d => ({ amount: d.total, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale })));
+  const incomeGroups = sumMoneyByCurrency(data.flatMap(d => d.total === null ? [] : [{ amount: d.total, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale }]));
 
   const doExport = () => exportToCSV("rent-roll", [t("reports.reference"), t("reports.property"), t("reports.unit"), t("reports.tenant"), t("reports.rent"), t("reports.charges"), t("reports.total"), t("reports.guaranteeStatus")], data.map(d => [
-    d.l.leaseReference, d.prop?.name ?? "", d.unit?.unitCode ?? "", d.tenant ? getTenantFullName(d.tenant) : "",
-    formatCurrency(d.currentRent, d.prop?.currencyCode, d.prop?.locale),
+    d.l.leaseReference, d.prop?.name ?? "", d.unitCodes, d.tenant ? getTenantFullName(d.tenant) : "",
+    d.currentRent === null ? t("advanceCycle.unknown") : formatCurrency(d.currentRent, d.prop?.currencyCode, d.prop?.locale),
     formatCurrency(d.contractualCharges, d.prop?.currencyCode, d.prop?.locale),
-    formatCurrency(d.total, d.prop?.currencyCode, d.prop?.locale),
+    d.total === null ? t("advanceCycle.unknown") : formatCurrency(d.total, d.prop?.currencyCode, d.prop?.locale),
     t(guaranteeStatusKeys[d.guarantee?.status ?? "none"]),
   ]));
 
@@ -161,9 +167,9 @@ function RentRollReport() {
       )}
       <div className="grid gap-3 grid-cols-2 lg:grid-cols-4">
         <KpiCard label={t("reports.activeLeases")} value={String(data.length)} />
-        <KpiCard label={t("reports.totalMonthlyRent")} value={formatMoneyGroups(rentGroups)} />
+        <KpiCard label={t("reports.totalMonthlyRent")} value={missingIndex ? t("advanceCycle.unknown") : formatMoneyGroups(rentGroups)} />
         <KpiCard label={t("reports.totalMonthlyCharges")} value={formatMoneyGroups(chargesGroups)} />
-        <KpiCard label={t("reports.totalMonthlyIncome")} value={formatMoneyGroups(incomeGroups)} />
+        <KpiCard label={t("reports.totalMonthlyIncome")} value={missingIndex ? t("advanceCycle.unknown") : formatMoneyGroups(incomeGroups)} />
       </div>
       <ReportToolbar count={data.length} onExport={doExport} singular="reports.countLease" plural="reports.countLeases" />
       <Card>
@@ -190,10 +196,10 @@ function RentRollReport() {
                   )}
                 </TableCell>
                 <TableCell className="text-sm text-muted-foreground">{d.tenant ? <Link to={`/tenants/${d.tenant.id}`} className="hover:underline">{getTenantFullName(d.tenant)}</Link> : "—"}</TableCell>
-                <TableCell className="text-right text-sm text-muted-foreground">{formatCurrency(d.currentRent, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
+                <TableCell className="text-right text-sm text-muted-foreground">{d.currentRent === null ? t("advanceCycle.unknown") : formatCurrency(d.currentRent, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
                 <TableCell className="text-right text-sm text-muted-foreground">{formatCurrency(d.contractualCharges, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
-                <TableCell className="text-right text-sm text-muted-foreground">{formatCurrency(d.total, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
-                <TableCell><StatusBadge status={d.guarantee?.status ?? "none"} /></TableCell>
+                <TableCell className="text-right text-sm text-muted-foreground">{d.total === null ? t("advanceCycle.unknown") : formatCurrency(d.total, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
+                <TableCell><GuaranteeStatusBadge status={d.guarantee?.status ?? "none"} /></TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -205,7 +211,8 @@ function RentRollReport() {
 
 // ─── Occupancy ───
 function OccupancyReport() {
-  const { units, properties, tenants, getActiveLease, getActiveLeaseAssignmentForUnit, getLeaseAssignedUnits } = useAppData();
+  const app = useAppData();
+  const { units, properties, tenants, getActiveLease, getActiveLeaseAssignmentForUnit, getLeaseAssignedUnits } = app;
   const { t } = useSettings();
   const now = useBusinessNow();
   const [propFilter, setPropFilter] = useState("all");
@@ -221,11 +228,8 @@ function OccupancyReport() {
       const a = getActiveLeaseAssignmentForUnit(u.id, onDate);
       const lease = a?.lease ?? getActiveLease(u.id, onDate);
       if (lease && !rentSharesByLease.has(lease.id)) {
-        rentSharesByLease.set(lease.id, getCurrentUnitRentShares(
-          lease,
-          getLeaseAssignedUnits(lease.id, { activeOnly: true, onDate }).map(row => row.assignment),
-          onDate,
-        ));
+        const assignments = getLeaseAssignedUnits(lease.id, { activeOnly: true, onDate }).map(row => row.assignment);
+        rentSharesByLease.set(lease.id, displayedMonthlyPricing(lease, onDate, app, assignments).unitRentShares);
       }
       const rent = lease ? rentSharesByLease.get(lease.id)?.get(u.id) : undefined;
       const tenant = lease ? tenants.find(t => t.id === lease.primaryTenantId) : null;
@@ -234,7 +238,7 @@ function OccupancyReport() {
       return { u, prop, lease, tenant, role, displayStatus, rent };
     });
     return statusFilter === "all" ? rows : rows.filter(d => d.displayStatus === statusFilter);
-  }, [units, properties, tenants, getActiveLease, getActiveLeaseAssignmentForUnit, getLeaseAssignedUnits, propFilter, statusFilter, now]);
+  }, [app, units, properties, tenants, getActiveLease, getActiveLeaseAssignmentForUnit, getLeaseAssignedUnits, propFilter, statusFilter, now]);
 
   const occupiedPrimary = data.filter(d => d.role === "primary").length;
   const occupiedAncillary = data.filter(d => d.role === "ancillary").length;
@@ -252,7 +256,7 @@ function OccupancyReport() {
       <FilterBar>
         <PropertyFilter value={propFilter} onChange={setPropFilter} properties={properties} />
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[160px] h-9 text-sm"><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
+          <SelectTrigger><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t("filter.allStatuses")}</SelectItem>
             <SelectItem value="occupied">{t("status.occupied")}</SelectItem>
@@ -311,36 +315,19 @@ function OverdueReport() {
   const [propFilter, setPropFilter] = useState("all");
   const now = useBusinessNow();
 
-  const data = useMemo(() => {
-    const groups = new Map<string, typeof receivableItems>();
-    for (const item of receivableItems) {
-      if (!item.tenantId || !isReceivableOutstanding(item) ||
-          (propFilter !== "all" && item.propertyId !== propFilter)) continue;
-      const key = JSON.stringify([item.tenantId, item.leaseId, item.propertyId]);
-      const group = groups.get(key) ?? [];
-      group.push(item);
-      groups.set(key, group);
-    }
-    return [...groups.values()].map(relevant => {
-      const first = relevant[0];
-      const tenant = tenants.find(t => t.id === first.tenantId);
-      const lease = leases.find(l => l.id === first.leaseId);
-      const prop = properties.find(p => p.id === first.propertyId);
-      const overdueItems = relevant.filter(ri => ri.dueDate < propertyBusinessDateISO(prop, now));
-      const overdueGroups = sumMoneyByCurrency(overdueItems.map(ri => ({ amount: ri.outstandingAmount, currencyCode: ri.currencyCode })));
-      const outstandingGroups = sumMoneyByCurrency(relevant.map(ri => ({ amount: ri.outstandingAmount, currencyCode: ri.currencyCode })));
-      return { tenant, overdueGroups, outstandingGroups, hasOverdue: overdueItems.length > 0, lease, prop, key: JSON.stringify([first.tenantId, first.leaseId, first.propertyId]) };
-    }).filter(d => d.hasOverdue && d.tenant);
-  }, [leases, properties, tenants, receivableItems, propFilter, now]);
-
-  const overdueTenantCount = new Set(data.map(d => d.tenant!.id)).size;
+  const data = useMemo(() => overdueAccounts(
+    propFilter === "all" ? receivableItems : receivableItems.filter(item => item.propertyId === propFilter),
+    tenants, leases, properties, now,
+  ), [leases, properties, tenants, receivableItems, propFilter, now]);
+  const overdueTenantCount = new Set(data.flatMap(d => d.tenant ? [d.tenant.id] : [])).size;
   const totalOverdueGroups = sumMoneyByCurrency(data.flatMap(d => d.overdueGroups.map(g => ({ amount: g.amount, currencyCode: g.currencyCode, locale: g.locale }))));
   const totalOutstandingGroups = sumMoneyByCurrency(data.flatMap(d => d.outstandingGroups.map(g => ({ amount: g.amount, currencyCode: g.currencyCode, locale: g.locale }))));
 
-  const doExport = () => exportToCSV("overdue", [t("reports.tenant"), t("reports.lease"), t("reports.property"), t("reports.overdueAmount"), t("reports.outstandingAmount")], data.map(d => [
-    d.tenant ? getTenantFullName(d.tenant) : "", d.lease?.leaseReference ?? "", d.prop?.name ?? "",
+  const doExport = () => exportToCSV("overdue", [t("reports.tenant"), t("reports.lease"), t("reports.property"), t("reports.overdueAmount"), t("reports.outstandingAmount"), t("reports.disputedOfTotal")], data.map(d => [
+    d.tenant ? getTenantFullName(d.tenant) : t("reports.noDebtor"), d.lease?.leaseReference ?? "", d.prop?.name ?? "",
     formatMoneyGroups(d.overdueGroups),
     formatMoneyGroups(d.outstandingGroups),
+    formatMoneyGroups(d.disputedGroups, ""),
   ]));
 
   return (
@@ -353,22 +340,29 @@ function OverdueReport() {
       </div>
       <ReportToolbar count={data.length} onExport={doExport} singular="reports.countBalance" plural="reports.countBalances" />
       <Card>
-        <Table>
-          <TableHeader><TableRow>
+        <Table className="max-md:block">
+          <TableHeader className="max-md:sr-only"><TableRow>
             <TableHead className="text-xs">{t("reports.tenant")}</TableHead><TableHead className="text-xs">{t("reports.lease")}</TableHead>
             <TableHead className="text-xs">{t("reports.property")}</TableHead>
             <TableHead className="text-xs text-right">{t("reports.overdueAmount")}</TableHead><TableHead className="text-xs text-right">{t("reports.outstandingAmount")}</TableHead>
           </TableRow></TableHeader>
-          <TableBody>
+          <TableBody className="max-md:block">
             {data.length === 0 ? (
               <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground py-8">{t("reports.noOverdueTenants")}</TableCell></TableRow>
             ) : data.map(d => (
-              <TableRow key={d.key}>
-                <TableCell className="text-sm text-muted-foreground"><Link to={`/tenants/${d.tenant!.id}`} className="hover:underline">{getTenantFullName(d.tenant!)}</Link></TableCell>
-                <TableCell className="font-mono text-xs text-muted-foreground">{d.lease ? <Link to={`/leases/${d.lease.id}`} className="hover:underline">{d.lease.leaseReference}</Link> : "—"}</TableCell>
-                <TableCell className="text-sm text-muted-foreground">{d.prop?.name ?? "—"}</TableCell>
-                <TableCell className="text-right text-sm text-muted-foreground">{formatMoneyGroups(d.overdueGroups)}</TableCell>
-                <TableCell className="text-right text-sm text-muted-foreground">{formatMoneyGroups(d.outstandingGroups)}</TableCell>
+              <TableRow key={d.key} className="max-md:grid max-md:grid-cols-2 max-md:py-2 max-md:[&_td]:break-words max-md:[&_td]:py-1">
+                <TableCell className="text-sm font-medium">{d.tenant ? <Link to={`/tenants/${d.tenant.id}`} className="hover:underline">{getTenantFullName(d.tenant)}</Link> : t("reports.noDebtor")}</TableCell>
+                <TableCell className="font-mono text-xs max-md:text-right">{d.lease ? <Link to={`/leases/${d.lease.id}`} className="hover:underline">{d.lease.leaseReference}</Link> : "—"}</TableCell>
+                <TableCell className="col-span-2 text-sm text-muted-foreground">{d.prop?.name ?? "—"}</TableCell>
+                <TableCell className="col-span-2 text-right text-sm font-medium">
+                  <span className="float-left text-muted-foreground md:hidden">{t("reports.overdueAmount")}</span>
+                  {formatMoneyGroups(d.overdueGroups)}
+                  {!!d.disputedGroups.length && <div className="clear-both text-xs font-normal text-muted-foreground">{t("reports.disputedOfTotal")}: {formatMoneyGroups(d.disputedGroups)}</div>}
+                </TableCell>
+                <TableCell className="col-span-2 text-right text-sm">
+                  <span className="float-left text-muted-foreground md:hidden">{t("reports.outstandingAmount")}</span>
+                  {formatMoneyGroups(d.outstandingGroups)}
+                </TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -414,7 +408,7 @@ function LeaseExpiryReport() {
       <FilterBar>
         <PropertyFilter value={propFilter} onChange={setPropFilter} properties={properties} />
         <Select value={range} onValueChange={setRange}>
-          <SelectTrigger className="w-[160px] h-9 text-sm"><SelectValue /></SelectTrigger>
+          <SelectTrigger><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="30">{t("reports.next30Days")}</SelectItem>
             <SelectItem value="60">{t("reports.next60Days")}</SelectItem>
@@ -464,7 +458,16 @@ function DepositsReport() {
   const { guarantees, leases, properties, tenants } = useAppData();
   const { t } = useSettings();
   const [propFilter, setPropFilter] = useState("all");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [params, setParams] = useSearchParams();
+  const [status, setStatus] = useState("all");
+  const statusFilter = params.get("issues") === "1" ? "issues" : status;
+  const setStatusFilter = (value: string) => {
+    setStatus(value === "issues" ? "all" : value);
+    const next = new URLSearchParams(params);
+    if (value === "issues") next.set("issues", "1");
+    else next.delete("issues");
+    setParams(next, { replace: true });
+  };
 
   const data = useMemo(() => {
     return guarantees
@@ -475,12 +478,12 @@ function DepositsReport() {
         return { g, lease, prop, tenant };
       })
       .filter(d => propFilter === "all" || d.prop?.id === propFilter)
-      .filter(d => statusFilter === "all" || d.g.status === statusFilter);
+      .filter(d => statusFilter === "all" || (statusFilter === "issues" ? hasGuaranteeIssue(d.g.status) : d.g.status === statusFilter));
   }, [guarantees, leases, properties, tenants, propFilter, statusFilter]);
 
   const expectedGroups = sumMoneyByCurrency(data.map(d => ({ amount: d.g.expectedAmount, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale })));
   const receivedGroups = sumMoneyByCurrency(data.map(d => ({ amount: d.g.receivedAmount, currencyCode: d.prop?.currencyCode ?? "EUR", locale: d.prop?.locale })));
-  const pending = data.filter(d => d.g.status === "pending" || d.g.status === "incomplete").length;
+  const pending = data.filter(d => hasGuaranteeIssue(d.g.status)).length;
 
   const doExport = () => exportToCSV("deposits", [t("reports.lease"), t("reports.tenant"), t("reports.property"), t("reports.type"), t("reports.expected"), t("reports.received"), t("reports.status")], data.map(d => [
     d.lease?.leaseReference ?? "", d.tenant ? getTenantFullName(d.tenant) : "", d.prop?.name ?? "",
@@ -495,14 +498,15 @@ function DepositsReport() {
       <FilterBar>
         <PropertyFilter value={propFilter} onChange={setPropFilter} properties={properties} />
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[160px] h-9 text-sm"><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
+          <SelectTrigger><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t("filter.allStatuses")}</SelectItem>
-            <SelectItem value="pending">{t("status.pending")}</SelectItem>
-            <SelectItem value="incomplete">{t("status.incomplete")}</SelectItem>
-            <SelectItem value="active">{t("status.active")}</SelectItem>
-            <SelectItem value="released">{t("status.released")}</SelectItem>
-            <SelectItem value="partially-retained">{t("status.partiallyRetained")}</SelectItem>
+            <SelectItem value="issues">{t("dashboard.guaranteeIssues")}</SelectItem>
+            <SelectItem value="pending">{t(guaranteeStatusKeys.pending)}</SelectItem>
+            <SelectItem value="incomplete">{t(guaranteeStatusKeys.incomplete)}</SelectItem>
+            <SelectItem value="active">{t(guaranteeStatusKeys.active)}</SelectItem>
+            <SelectItem value="released">{t(guaranteeStatusKeys.released)}</SelectItem>
+            <SelectItem value="partially-retained">{t(guaranteeStatusKeys["partially-retained"])}</SelectItem>
           </SelectContent>
         </Select>
       </FilterBar>
@@ -532,7 +536,7 @@ function DepositsReport() {
                 <TableCell className="text-xs text-muted-foreground">{t(guaranteeTypeKeys[d.g.type])}</TableCell>
                 <TableCell className="text-right text-sm text-muted-foreground">{formatCurrency(d.g.expectedAmount, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
                 <TableCell className="text-right text-sm text-muted-foreground">{formatCurrency(d.g.receivedAmount, d.prop?.currencyCode, d.prop?.locale)}</TableCell>
-                <TableCell><StatusBadge status={d.g.status} /></TableCell>
+                <TableCell><GuaranteeStatusBadge status={d.g.status} /></TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -588,21 +592,21 @@ function MaintenanceBacklogReport() {
       <FilterBar>
         <PropertyFilter value={propFilter} onChange={setPropFilter} properties={properties} />
         <Select value={catFilter} onValueChange={setCatFilter}>
-          <SelectTrigger className="w-[150px] h-9 text-sm"><SelectValue placeholder={t("filter.allCategories")} /></SelectTrigger>
+          <SelectTrigger><SelectValue placeholder={t("filter.allCategories")} /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t("filter.allCategories")}</SelectItem>
             {(Object.keys(MAINTENANCE_CATEGORY_KEYS) as MaintenanceCategory[]).map(k => <SelectItem key={k} value={k}>{t(MAINTENANCE_CATEGORY_KEYS[k])}</SelectItem>)}
           </SelectContent>
         </Select>
         <Select value={prioFilter} onValueChange={setPrioFilter}>
-          <SelectTrigger className="w-[140px] h-9 text-sm"><SelectValue placeholder={t("filter.allPriorities")} /></SelectTrigger>
+          <SelectTrigger><SelectValue placeholder={t("filter.allPriorities")} /></SelectTrigger>
           <SelectContent>
             <SelectItem value="all">{t("filter.allPriorities")}</SelectItem>
             {(Object.keys(MAINTENANCE_PRIORITY_KEYS) as MaintenancePriority[]).map(k => <SelectItem key={k} value={k}>{t(MAINTENANCE_PRIORITY_KEYS[k])}</SelectItem>)}
           </SelectContent>
         </Select>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[140px] h-9 text-sm"><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
+          <SelectTrigger><SelectValue placeholder={t("filter.allStatuses")} /></SelectTrigger>
           <SelectContent>
             <SelectItem value="backlog">{t("reports.openBacklog")}</SelectItem>
             <SelectItem value="all">{t("filter.allStatuses")}</SelectItem>
@@ -649,6 +653,15 @@ function MaintenanceBacklogReport() {
 
 // ─── Main ───
 export default function Reports() {
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") ?? "rent-roll";
+  const validTab = ["rent-roll", "occupancy", "overdue", "lease-expiry", "deposits", "maintenance", "loans", "cash-flow"].includes(tab);
+  const onTabChange = (value: string) => {
+    const next = new URLSearchParams(params);
+    next.set("tab", value);
+    next.delete("issues");
+    setParams(next, { replace: true });
+  };
   const { t } = useSettings();
   return (
     <div className="page-shell">
@@ -657,13 +670,15 @@ export default function Reports() {
         <p className="page-description">{t("reports.subtitle")}</p>
       </div>
 
-      <Tabs defaultValue="rent-roll" className="space-y-4">
-        <TabsList className="print:hidden">
+      <Tabs value={validTab ? tab : "rent-roll"} onValueChange={onTabChange} className="space-y-4">
+        <TabsList className="h-auto flex-wrap print:hidden">
           <TabsTrigger value="rent-roll">{t("reports.rentRoll")}</TabsTrigger>
           <TabsTrigger value="occupancy">{t("reports.occupancy")}</TabsTrigger>
           <TabsTrigger value="overdue">{t("reports.overdue")}</TabsTrigger>
           <TabsTrigger value="lease-expiry">{t("reports.leaseExpiry")}</TabsTrigger>
           <TabsTrigger value="deposits">{t("reports.deposits")}</TabsTrigger>
+          <TabsTrigger value="cash-flow">{t("reports.cashFlow")}</TabsTrigger>
+          <TabsTrigger value="loans">{t("nav.loans")}</TabsTrigger>
           <TabsTrigger value="maintenance">{t("maintenance.title")}</TabsTrigger>
         </TabsList>
 
@@ -672,6 +687,8 @@ export default function Reports() {
         <TabsContent value="overdue"><OverdueReport /></TabsContent>
         <TabsContent value="lease-expiry"><LeaseExpiryReport /></TabsContent>
         <TabsContent value="deposits"><DepositsReport /></TabsContent>
+        <TabsContent value="cash-flow"><CashReport /></TabsContent>
+        <TabsContent value="loans"><DebtReport /></TabsContent>
         <TabsContent value="maintenance"><MaintenanceBacklogReport /></TabsContent>
       </Tabs>
     </div>

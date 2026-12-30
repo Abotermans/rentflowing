@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReceivableItem } from "@/types/receivables";
 
@@ -35,6 +35,8 @@ vi.mock("@/components/payments/QuickPayReceivableDialog", () => ({ QuickPayRecei
 
 import Payments from "@/pages/Payments";
 
+function LocationProbe() { return <output data-testid="query">{useLocation().search}</output>; }
+
 describe("payment overdue filter", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -48,5 +50,34 @@ describe("payment overdue filter", () => {
     fireEvent.click(screen.getByRole("button", { name: "payments.filter.overdueOnly" }));
     expect(screen.getByText("BE rent")).toBeInTheDocument();
     expect(screen.queryByText("GB rent")).not.toBeInTheDocument();
+  });
+
+  it("includes past due disputed balances in dashboard drill-down without changing their status", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-30T22:30:00.000Z"));
+    rows.push({ ...rows[0], id: "dispute", label: "Disputed invoice", status: "disputed" });
+    try {
+      render(<MemoryRouter initialEntries={["/payments?overdue=1"]}><Payments /></MemoryRouter>);
+      expect(screen.getByText("Disputed invoice").closest("tr")).toHaveTextContent(/disputed/i);
+    } finally {
+      rows.pop();
+    }
+  });
+
+  it("keeps dashboard overdue context in the URL and preserves unrelated parameters when toggled", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-30T22:30:00.000Z"));
+    render(<MemoryRouter initialEntries={["/payments?overdue=1&keep=1"]}><Payments /><LocationProbe /></MemoryRouter>);
+    const filter = screen.getByRole("button", { name: "payments.filter.overdueOnly" });
+    expect(filter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("BE rent")).toBeInTheDocument();
+    expect(screen.queryByText("GB rent")).not.toBeInTheDocument();
+    fireEvent.click(filter);
+    expect(filter).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("GB rent")).toBeInTheDocument();
+    expect(screen.getByTestId("query")).toHaveTextContent("?keep=1");
+    fireEvent.click(filter);
+    expect(filter).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("query")).toHaveTextContent("?keep=1&overdue=1");
   });
 });

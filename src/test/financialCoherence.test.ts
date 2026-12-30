@@ -63,6 +63,83 @@ const lease = { id: "l1", unitId: "u1", startDate: "2026-01-01", endDate: "2026-
 const assignment = { leaseId: "l1", unitId: "u1", startDate: "2026-01-01", endDate: null } as LeaseUnitAssignment;
 
 describe("financial calculation coherence", () => {
+  it.each([
+    ["BE", "Europe/Brussels", "2026-11-19T23:30:00Z", 33.33],
+    ["GB", "Europe/London", "2026-11-20T00:30:00+02:00", 66.67],
+    ["BE", "UTC", "2026-11-19T23:30:00Z", 66.67],
+    ["BE", "America/New_York", "2026-11-20", 33.33],
+  ] as const)("starts vacancy on the property's onboarding day (%s, %s, %s)", (countryCode, timeZone, createdAt, expected) => {
+    const data = inputs([unit("u1", { baseRent: 1000, createdAt })], cost({ status: "cancelled" }), []);
+    const localProperty = { ...property, countryCode, timeZone };
+    const window = { start: "2026-11-19", end: "2026-11-20" };
+    const unitReport = getUnitProfitability("u1", data, localProperty, window);
+    const propertyReport = getPropertyProfitability("p1", data, localProperty, window);
+    expect(unitReport.revenue).toMatchObject({ theoreticalRent: expected, vacancyLoss: expected });
+    expect(propertyReport.revenue).toMatchObject({ theoreticalRent: expected, vacancyLoss: expected });
+  });
+
+  it("keeps an explicit availability date ahead of a timestamp-derived onboarding date", () => {
+    const data = inputs([unit("u1", { baseRent: 1000, availableFrom: "2026-11-19", createdAt: "2026-11-19T23:30:00Z" })], cost({ status: "cancelled" }), []);
+    const localProperty = { ...property, countryCode: "BE", timeZone: "Europe/Brussels" };
+    const window = { start: "2026-11-19", end: "2026-11-20" };
+    expect(getUnitProfitability("u1", data, localProperty, window).revenue.vacancyLoss).toBe(66.67);
+    expect(getPropertyProfitability("p1", data, localProperty, window).revenue.vacancyLoss).toBe(66.67);
+  });
+
+  it("does not invent decades of vacancy before an onboarded unit existed", () => {
+    const data = inputs([unit("u1", { baseRent: 1000, createdAt: "2026-11-19T10:00:00Z" })], cost({ status: "cancelled" }), []);
+    const window = { start: "1970-01-01", end: "2026-11-19" };
+    expect(getUnitRevenueSummary("u1", data, window)).toMatchObject({ theoreticalRent: 33.33, vacancyLoss: 33.33 });
+    expect(getPropertyRevenueSummary("p1", data, window)).toMatchObject({ theoreticalRent: 33.33, vacancyLoss: 33.33 });
+  });
+
+  it("includes documented historical occupancy earlier than the unit's onboarding date", () => {
+    const data = inputs([unit("u1", { baseRent: 1000, createdAt: "2026-11-19T10:00:00Z" })], cost({ status: "cancelled" }), []);
+    data.leases = [{ ...lease, lifecycleStage: "active", startDate: "2025-11-01", endDate: "2027-10-31" }];
+    data.assignments = [{ ...assignment, startDate: "2025-11-01", endDate: "2027-10-31" }];
+    const window = { start: "1970-01-01", end: "2026-11-19" };
+    expect(getUnitRevenueSummary("u1", data, window)).toMatchObject({ theoreticalRent: 12633.33, vacancyLoss: 0 });
+    expect(getPropertyRevenueSummary("p1", data, window)).toMatchObject({ theoreticalRent: 12633.33, vacancyLoss: 0 });
+  });
+
+  it("keeps pre-amendment paid rent attributable when indexation starts mid-month", () => {
+    const data = inputs([unit("u1", { unitType: "apartment" })], cost({ status: "cancelled" }), []);
+    const indexed = {
+      indexationEnabled: true, indexationBaseDate: "2025-11-01",
+      indexationBaseIndex: 100, indexationCurrentIndex: 110, indexationCapPercent: 5,
+      indexationRoundingMode: "nearest-cent" as const,
+    };
+    data.leases = [{ ...lease, ...indexed, propertyId: "p1", startDate: "2025-11-01",
+      endDate: "2027-10-31", dueDayOfMonth: 1, rentFormula: 1, monthlyRent: 1000,
+      monthlyCharges: 0, lifecycleStage: "active", pricingMode: "all-inclusive",
+      primaryTenantId: "tenant", coTenantIds: [], tenantIds: ["tenant"], billingTenantId: "tenant" }];
+    data.assignments = [{ ...assignment, startDate: "2025-11-01", rentShare: 1000, chargesShare: 0 }];
+    data.amendments = [{ id: "index", leaseId: "l1", amendmentNumber: 1, title: "Indexation",
+      effectiveDate: "2026-11-19", signedDate: "2026-11-19", status: "active",
+      reason: "", notes: "", supersedesAmendmentId: null, createdAt: "2026-11-19", updatedAt: "2026-11-19" }];
+    data.amendmentChanges = [{ id: "index-change", amendmentId: "index", fieldName: "indexationSettings",
+      changeType: "set", oldValue: { indexationEnabled: false }, newValue: indexed,
+      createdAt: "2026-11-19", updatedAt: "2026-11-19" }];
+    data.receivables = [
+      { id: "november", leaseId: "l1", propertyId: "p1", unitId: "u1", itemType: "rent",
+        origin: "lease-schedule", periodMonth: "2026-11", cycleEndDate: "2026-11-30",
+        dueDate: "2026-11-01", expectedAmount: 1000, allocatedAmount: 1000, outstandingAmount: 0, status: "paid" },
+      { id: "december", leaseId: "l1", propertyId: "p1", unitId: "u1", itemType: "rent",
+        origin: "lease-schedule", periodMonth: "2026-12", cycleEndDate: "2026-12-31",
+        dueDate: "2026-12-01", expectedAmount: 1050, allocatedAmount: 0, outstandingAmount: 1050, status: "open" },
+    ] as ReceivableItem[];
+    const window = { start: "2026-11-01", end: "2026-12-31" };
+    expect(getUnitProfitability("u1", data, property, window).unitAttributionIssueCount).toBe(0);
+    expect(getPropertyProfitability("p1", data, property, window).scheduleCycleIssueCount).toBe(0);
+    expect(getUnitProfitability("u1", data, property, window).revenue.billedRent).toBe(2050);
+    expect(getUnitProfitability("u1", data, property, window).revenue.collectedRent).toBe(1000);
+    data.receivables = data.receivables.map((item, index) => index === 1
+      ? { ...item, expectedAmount: 1000, allocatedAmount: 700, outstandingAmount: 300, status: "partially-paid" }
+      : item);
+    expect(getUnitProfitability("u1", data, property, window).unitAttributionIssueCount).toBe(1);
+    expect(getPropertyProfitability("p1", data, property, window).scheduleCycleIssueCount).toBe(1);
+  });
+
   it("flags mixed receivable currencies for unit and property returns only in the affected period", () => {
     const data = inputs([unit()], cost({ status: "cancelled" }), []);
     data.receivables = [

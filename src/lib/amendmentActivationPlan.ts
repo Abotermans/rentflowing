@@ -3,14 +3,15 @@ import type { LeaseAmendment, LeaseAmendmentChange } from "../types/amendments.t
 import type { ReceivableItem } from "../types/receivables.ts";
 import type { IntegrityState } from "./integrity/types.ts";
 import { canActivateAmendment } from "./integrity/amendmentIntegrity.ts";
-import { getAmendmentChanges, getEffectiveLeaseTerms, leaseForBillingCycle } from "./amendments.ts";
+import { compareAmendments } from "./amendmentOrder.ts";
+import { getAmendmentChanges, getEffectiveLeaseTerms } from "./amendments.ts";
 import { applyAssignmentShareChange, assignmentIsActiveOn } from "./leaseAssignments.ts";
 import {
   generateLeaseReceivables,
-  getOpenEndedReceivableThroughDate,
+  type ActivatedAmendmentReceivableReconciliation,
   reconcileActivatedAmendmentReceivables,
 } from "./leaseReceivables.ts";
-import { getRentFormulaSegmentStart } from "./leaseCycles.ts";
+import { validAmount } from "./leaseBillingTerms.ts";
 import { deriveTenantStatusFromLeases } from "./tenantStatus.ts";
 
 export interface AmendmentActivationPlan {
@@ -23,6 +24,7 @@ export interface AmendmentActivationPlan {
   changedAssignments: { item: LeaseUnitAssignment; expectedUpdatedAt?: string }[];
   changedAmendments: { item: LeaseAmendment; expectedUpdatedAt: string }[];
   removedReceivables: ReceivableItem[];
+  catchUpReceivables: ReceivableItem[];
   freshReceivables: ReceivableItem[];
   changedTenants: { item: Tenant; expectedUpdatedAt: string }[];
 }
@@ -72,9 +74,6 @@ export function planAmendmentActivation(
   const dayBefore = priorDay.toISOString().slice(0, 10);
   const changes = getAmendmentChanges(id, workingChanges);
   const leaseAssignments = state.leaseUnitAssignments.filter(item => item.leaseId === am.leaseId);
-  const validAmount = (value: unknown) =>
-    (typeof value === "number" || (typeof value === "string" && value.trim().length > 0))
-    && Number.isFinite(Number(value)) && Number(value) >= 0;
   const validRecordedBase = (fieldName: LeaseAmendmentChange["fieldName"]) =>
     changes.some(change => change.fieldName === fieldName
       && validAmount(change.oldValue) && validAmount(change.newValue));
@@ -129,10 +128,7 @@ export function planAmendmentActivation(
 
   const previousActives = workingAmendments
     .filter(a => a.leaseId === am.leaseId && a.id !== id && a.status === "active")
-    .slice()
-    .sort((x, y) => x.effectiveDate !== y.effectiveDate
-      ? y.effectiveDate.localeCompare(x.effectiveDate)
-      : y.amendmentNumber - x.amendmentNumber);
+    .sort((x, y) => compareAmendments(y, x));
   const supersededId = previousActives[0]?.id ?? am.supersedesAmendmentId ?? null;
   const endedIds = new Set(previousActives.map(a => a.id));
   const nextAmendments = workingAmendments.map(a => {
@@ -193,30 +189,61 @@ export function planAmendmentActivation(
   };
 
   const property = state.properties.find(p => p.id === patched.propertyId);
-  const segmentStart = getRentFormulaSegmentStart(patched, businessDate, nextAmendments, workingChanges);
-  const regeneratedResult = generateLeaseReceivables(patched, {
-    currencyCode: property?.currencyCode ?? "EUR", genId, today: businessDate,
-    leadDays: receivableLeadDays,
-    assignments: termState.leaseUnitAssignments,
-    units: state.units,
-    scheduleStartDate: segmentStart,
-    leaseForCycle: (cycle, dueDate) => leaseForBillingCycle(patched, cycle.startDate, dueDate, termState),
-    openEndedThroughDate: patched.endDate ? undefined : getOpenEndedReceivableThroughDate(
-      businessDate, patched.rentFormula, segmentStart,
-      receivableLeadDays, patched.dueDayOfMonth,
-    ),
-  });
-  if (regeneratedResult.unassignedCycleStarts.length) {
-    return {
-      ok: false,
-      reason: `No main unit is assigned for billing cycle ${regeneratedResult.unassignedCycleStarts[0]}. Check the amendment unit dates.`,
-    };
+  const linked = new Set(state.allocations.map(allocation => allocation.receivableItemId));
+  let reconciliation: ActivatedAmendmentReceivableReconciliation;
+  const catchUpReceivables: ReceivableItem[] = [];
+  try {
+    // The new anchor makes earlier cycles invisible to subsequent billing runs.
+    // Complete the previous segment from its own terms, never rewriting issued bills.
+    if (rentFormulaChange && eff > lease.startDate) {
+      const previous = generateLeaseReceivables({
+        ...lease, endDate: lease.endDate && lease.endDate < eff ? lease.endDate : dayBefore,
+      }, {
+        currencyCode: property?.currencyCode ?? "EUR", genId, today: businessDate, leadDays: 0,
+        history: {
+          assignments: leaseAssignments, units: state.units,
+          amendments: workingAmendments, amendmentChanges: workingChanges,
+        },
+      });
+      if (previous.unassignedCycleStarts.length) {
+        return { ok: false, reason: `Missing main unit for prior billing cycle ${previous.unassignedCycleStarts[0]}.` };
+      }
+      const issued = new Map(state.receivableItems
+        .filter(row => row.leaseId === lease.id && row.origin === "lease-schedule")
+        .map(row => [`${row.itemType}:${row.periodMonth ?? row.dueDate.slice(0, 7)}`, row]));
+      for (const row of previous.receivables) {
+        const existing = issued.get(`${row.itemType}:${row.periodMonth}`);
+        if (!existing) {
+          catchUpReceivables.push(row);
+        } else if (existing.cycleEndDate !== row.cycleEndDate &&
+          (existing.cycleEndDate || lease.rentFormula !== 1 || !(previous.segmentStart ?? lease.startDate).endsWith("-01"))) {
+          return { ok: false, reason: `Review existing service coverage for ${row.periodMonth} before changing the formula.` };
+        }
+      }
+    }
+    const regenerated = generateLeaseReceivables(patched, {
+      currencyCode: property?.currencyCode ?? "EUR", genId, today: businessDate,
+      leadDays: receivableLeadDays,
+      history: {
+        assignments: termState.leaseUnitAssignments, units: state.units,
+        amendments: leaseAmendments, amendmentChanges: termState.amendmentChanges,
+      },
+      replacement: rentFormulaChange || patched.endDate !== lease.endDate
+        ? { fromDate: eff, existing: state.receivableItems, linked } : undefined,
+    });
+    if (regenerated.unassignedCycleStarts.length) {
+      return {
+        ok: false,
+        reason: `No main unit is assigned for billing cycle ${regenerated.unassignedCycleStarts[0]}. Check the amendment unit dates.`,
+      };
+    }
+    reconciliation = reconcileActivatedAmendmentReceivables(
+      state.receivableItems, regenerated.receivables, patched.id, eff, linked, regenerated.segmentStart,
+    );
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : "Unable to validate the billing schedule." };
   }
-  const regenerated = regeneratedResult.receivables;
-  const { nextReceivables, removedReceivables, freshReceivables } = reconcileActivatedAmendmentReceivables(
-    state.receivableItems, regenerated, patched.id, eff,
-    new Set(state.allocations.map(allocation => allocation.receivableItemId)),
-  );
+  const { nextReceivables, removedReceivables, freshReceivables } = reconciliation;
 
   const oldAssignmentsById = new Map(state.leaseUnitAssignments
     .filter(a => a.leaseId === am.leaseId).map(item => [item.id, item]));
@@ -250,8 +277,8 @@ export function planAmendmentActivation(
   return { ok: true, plan: {
     lease: patched, originalLeaseUpdatedAt: lease.updatedAt,
     assignments: nextAssignments, amendments: nextAmendments,
-    receivables: nextReceivables, tenants: nextTenants,
+    receivables: [...nextReceivables, ...catchUpReceivables], tenants: nextTenants,
     changedAssignments, changedAmendments,
-    removedReceivables, freshReceivables, changedTenants,
+    removedReceivables, catchUpReceivables, freshReceivables, changedTenants,
   } };
 }

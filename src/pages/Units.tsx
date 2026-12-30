@@ -1,3 +1,7 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useBusinessNow } from "@/hooks/use-business-now";
@@ -5,9 +9,9 @@ import { useAppData } from "@/context/AppContext";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { DoorOpen, Plus, Search, Pencil, AlertTriangle, HelpCircle } from "lucide-react";
+import { DoorOpen, Pencil, AlertTriangle, HelpCircle } from "lucide-react";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { DateInput } from "@/components/shared/DateInput";
 import { Link } from "react-router-dom";
@@ -353,8 +357,7 @@ export default function Units() {
 
   const filtered = unitsWithOccupancy.filter(({ unit: u, occupancy }) => {
     const prop = properties.find(p => p.id === u.propertyId);
-    const q = search.toLowerCase();
-    const matchSearch = !q || u.unitCode.toLowerCase().includes(q) || u.unitLabel.toLowerCase().includes(q) || (prop?.name.toLowerCase().includes(q) ?? false);
+    const matchSearch = matchesRecord(search, u.unitCode, u.unitLabel, prop?.name);
     const matchProp = filterProperty.length === 0 || filterProperty.includes(u.propertyId);
     const matchType = filterType.length === 0 || filterType.includes(u.unitType);
     // Stored operational filters match unit.currentStatus; occupancy filters match derived lease reality.
@@ -392,21 +395,12 @@ export default function Units() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("units.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="h-9 min-w-[180px] max-w-[400px] pl-9 sm:w-auto" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("units.add")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("units.title")}
+        search={search} onSearch={setSearch} placeholder={t("units.searchPlaceholder")}
+        action={t("units.add")} onAdd={canWrite ? openAdd : undefined} />
 
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
           <MultiSelectFilter
             label={t("filter.property")}
             icon={PROPERTY_ICON}
@@ -433,19 +427,24 @@ export default function Units() {
             }))}
           />
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("units.title").toLowerCase()}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "reports.countUnit" : "units.title").toLowerCase()}
         </span>
       </div>
 
       {units.length === 0 ? (
         <EmptyState icon={DoorOpen} title={t("units.empty")} description={t("units.emptyDesc")} actionLabel={canWrite ? t("units.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterProperty([]);
+          setFilterType([]);
+          setFilterOccupancy([]);
+        }} />
       ) : (
         <TooltipProvider>
           <Card>
-            <Table>
+            <RecordTable summary={["code", "occupancy", "property", "rent"]}>
               <TableHeader>
                 <TableRow>
                   <SortableTableHead sortKey="code" sort={sort} onSort={toggle}>{t("units.code")}</SortableTableHead>
@@ -467,7 +466,7 @@ export default function Units() {
                   const prop = properties.find(p => p.id === u.propertyId);
                   return (
                     <TableRow key={u.id} className="cursor-pointer" onClick={() => navigate(`/units/${u.id}`)}>
-                      <TableCell className="font-mono text-xs text-muted-foreground">{u.unitCode}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground"><Link to={`/units/${u.id}`} onClick={e => e.stopPropagation()} className="font-medium hover:text-primary">{u.unitCode}</Link></TableCell>
                       <TableCell className="text-muted-foreground">{u.unitLabel}</TableCell>
                       <TableCell className="text-muted-foreground">
                         {prop ? <Link to={`/properties/${prop.id}`} className="hover:underline" onClick={e => e.stopPropagation()}>{prop.name}</Link> : "—"}
@@ -508,7 +507,7 @@ export default function Units() {
                       </TableCell>
                       {canWrite && <TableCell className="text-right">
                         <div className="flex justify-end gap-1" onClick={e => e.stopPropagation()}>
-                          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${u.unitCode}`} title={`Edit ${u.unitCode}`} onClick={() => openEdit(u)}><Pencil className="h-3.5 w-3.5" /></Button>
+                          <Button variant="ghost" size="icon" aria-label={`Edit ${u.unitCode}`} title={`Edit ${u.unitCode}`} onClick={() => openEdit(u)}><Pencil className="h-3.5 w-3.5" /></Button>
                           <DeleteDialog entityType="unit" entityId={u.id} entityLabel="unit" onDelete={handleDelete} />
                         </div>
                       </TableCell>}
@@ -516,7 +515,7 @@ export default function Units() {
                   );
                 })}
               </TableBody>
-            </Table>
+            </RecordTable>
             <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
           </Card>
         </TooltipProvider>
@@ -524,7 +523,7 @@ export default function Units() {
 
       {/* Unit Form Sheet */}
       <Dialog open={canWrite && sheetOpen} onOpenChange={setSheetOpen}>
-        <DialogContent>
+        <DialogContent size="large">
           <DialogHeader><DialogTitle>{editingUnit ? t("units.edit") : t("units.add")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-6">
             <FormField label={t("units.property")} required error={errors.propertyId}>
@@ -547,30 +546,30 @@ export default function Units() {
                     <Label>{t("units.bulkCreate")}</Label>
                     <p className="text-xs text-muted-foreground">{t("units.bulkCreateDescription")}</p>
                   </div>
-                  <Switch checked={bulkEnabled} onCheckedChange={setBulkEnabled} />
+                  <Switch aria-label={t("units.bulkCreate")} checked={bulkEnabled} onCheckedChange={setBulkEnabled} />
                 </div>
                 {bulkEnabled && (
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div>
                       <Label className="text-xs">{t("units.quantity")}</Label>
-                      <Input type="number" min={1} max={200} value={bulkCount} onChange={e => setBulkCount(Number(e.target.value))} />
+                      <Input type="number" aria-label={t("units.quantity")} min={1} max={200} value={bulkCount} onChange={e => setBulkCount(Number(e.target.value))} />
                     </div>
                     <div>
                       <Label className="text-xs">{t("units.startNumber")}</Label>
-                      <Input type="number" min={0} value={bulkStart} onChange={e => setBulkStart(Number(e.target.value))} />
+                      <Input type="number" aria-label={t("units.startNumber")} min={0} value={bulkStart} onChange={e => setBulkStart(Number(e.target.value))} />
                     </div>
                     <div>
                       <Label className="text-xs">{t("units.digits")}</Label>
-                      <Input type="number" min={0} max={6} value={bulkPadding} onChange={e => setBulkPadding(Number(e.target.value))} />
+                      <Input type="number" aria-label={t("units.digits")} min={0} max={6} value={bulkPadding} onChange={e => setBulkPadding(Number(e.target.value))} />
                     </div>
                   </div>
                 )}
               </div>
             )}
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <FormField label={bulkEnabled && !editingUnit ? t("units.unitCodePrefix") : t("units.unitCode")} required error={errors.unitCode}>
                 <Input value={form.unitCode} aria-invalid={!!errors.unitCode} onChange={e => { setForm(f => ({ ...f, unitCode: e.target.value })); if (e.target.value.trim()) clearFieldError("unitCode"); }} placeholder={bulkEnabled && !editingUnit ? "e.g. PARK-" : "e.g. PAR-A01"} />
-                {bulkEnabled && !editingUnit && generatedUnitCodes.length > 0 && (
+                {bulkEnabled && !editingUnit && form.unitCode.trim() && generatedUnitCodes.length > 0 && (
                   <p className="mt-1 text-xs text-muted-foreground">
                     {t("units.preview")}: {generatedUnitCodes.slice(0, 3).join(", ")}{generatedUnitCodes.length > 3 ? ` ... ${generatedUnitCodes[generatedUnitCodes.length - 1]}` : ""}
                   </p>
@@ -580,7 +579,7 @@ export default function Units() {
                 <Input value={form.unitLabel} aria-invalid={!!errors.unitLabel} onChange={e => { setForm(f => ({ ...f, unitLabel: e.target.value })); if (e.target.value.trim()) clearFieldError("unitLabel"); }} />
               </FormField>
             </div>
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <div className="flex items-center gap-1">
                   <Label>{t("units.type")} *</Label>
@@ -627,8 +626,8 @@ export default function Units() {
                 <StatusTransitionAlert validation={unitStatusValidation} />
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-4">
-              <div><Label>{t("units.floor")}</Label><Input type="number" value={form.floor ?? ""} onChange={e => setForm(f => ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <FormField label={t("units.floor")}><Input type="number" value={form.floor ?? ""} onChange={e => setForm(f => ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></FormField>
               <FormField label={`${t("units.surface")} (${selectedProperty?.measurementSystem === "imperial" ? "sq ft" : "m²"})`} error={errors.surfaceArea}>
                 <Input type="number" value={form.surfaceArea ?? ""} aria-invalid={!!errors.surfaceArea} onChange={e => { const value = e.target.value ? Number(e.target.value) : null; setForm(f => ({ ...f, surfaceArea: value })); if (value === null || positiveNumber(value)) clearFieldError("surfaceArea"); }} />
               </FormField>
@@ -636,7 +635,7 @@ export default function Units() {
                 <Input type="number" min={0} value={form.bedrooms} aria-invalid={!!errors.bedrooms} onChange={e => { const value = Number(e.target.value); setForm(f => ({ ...f, bedrooms: value })); if (nonNegativeNumber(value)) clearFieldError("bedrooms"); }} />
               </FormField>
             </div>
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <FormField label={t("units.bathrooms")} error={errors.bathrooms}>
                 <Input type="number" min={0} value={form.bathrooms} aria-invalid={!!errors.bathrooms} onChange={e => { const value = Number(e.target.value); setForm(f => ({ ...f, bathrooms: value })); if (nonNegativeNumber(value)) clearFieldError("bathrooms"); }} />
               </FormField>
@@ -650,14 +649,14 @@ export default function Units() {
 
             {/* Millième shares */}
             <div className="space-y-2 border-t pt-3">
-              <Label className="text-sm font-medium">{t("units.milliemeShares")}</Label>
+              <h3 className="font-semibold">{t("units.milliemeShares")}</h3>
               <p className="text-xs text-muted-foreground">
                 {t("units.milliemeHelp").replace(
                   "{base}",
                   formatMilliemeBase(selectedProperty?.milliemeBase ?? 1000, selectedProperty?.locale),
                 )}
               </p>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {((selectedProperty?.milliemeKeys?.length ? selectedProperty.milliemeKeys : [DEFAULT_MILLIEME_KEY])).map(k => {
                   const capacity = getMilliemeCapacityForUnit(selectedProperty, units, form.propertyId, editingUnit?.id, k);
                   const maxPerUnit = displayMilliemeMaxPerUnit(capacity.maxForUnit, bulkUnitCount);
@@ -667,7 +666,7 @@ export default function Units() {
                         <Label htmlFor={`millieme-${k}`} className="text-xs flex-1 capitalize">{k}</Label>
                         <Input
                           id={`millieme-${k}`}
-                          type="text" inputMode="decimal" className="w-28 h-8 text-right"
+                          type="text" inputMode="decimal" className="w-28 text-right"
                           placeholder={`≤ ${maxPerUnit}`}
                           value={milliemeDrafts[k] ?? ""}
                           aria-invalid={!!milliemeFieldErrors[k]}
@@ -697,8 +696,8 @@ export default function Units() {
               </div>
             </div>
 
-            <div>
-              <Label>{t("units.rentTiers")}</Label>
+            <div className="border-t pt-4">
+              <h3 className="mb-1 font-semibold">{t("units.rentTiers")}</h3>
               <p className="text-xs text-muted-foreground mb-2">{t("units.rentTiersHelp")}</p>
               <RentTiersEditor
                 baseRent={form.baseRent}
@@ -709,11 +708,11 @@ export default function Units() {
               />
             </div>
             <div className="flex items-center gap-3">
-              <Switch checked={form.furnished} onCheckedChange={v => setForm(f => ({ ...f, furnished: v }))} />
+              <Switch aria-label={t("units.furnished")} checked={form.furnished} onCheckedChange={v => setForm(f => ({ ...f, furnished: v }))} />
               <Label>{t("units.furnished")}</Label>
             </div>
-            <div><Label>{t("units.availableFrom")}</Label><DateInput value={form.availableFrom ?? ""} onChange={value => setForm(f => ({ ...f, availableFrom: value || null }))} /></div>
-            <div><Label>{t("units.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            <FormField label={t("units.availableFrom")}><DateInput value={form.availableFrom ?? ""} onChange={value => setForm(f => ({ ...f, availableFrom: value || null }))} /></FormField>
+            <FormField label={t("units.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setSheetOpen(false)}>{t("action.cancel")}</Button>

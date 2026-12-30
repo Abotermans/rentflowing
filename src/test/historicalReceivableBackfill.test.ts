@@ -232,6 +232,29 @@ describe("scheduled receivable status date", () => {
 });
 
 describe("generateHistoricalPaidLeaseReceivables", () => {
+  it.each(["", "2026-12-31"])("backfills early dues on the same horizon as onboarding (end: %s)", endDate => {
+    const source = lease({ startDate: "2026-01-15", endDate, dueDayOfMonth: 1 });
+    for (const today of ["2026-04-01", "2026-04-10"]) {
+      const opts = {
+        currencyCode: "EUR", today, genId: () => crypto.randomUUID(),
+        assignments: [assignment({ startDate: source.startDate })], units: mainUnits,
+      };
+      const paid = generateHistoricalPaidLeaseReceivables(source, opts);
+      const scheduled = generateLeaseReceivables(source, {
+        ...opts, leadDays: 0,
+        openEndedThroughDate: getOpenEndedReceivableThroughDate(today, 1, source.startDate, 0, 1),
+      });
+      const slots = new Set(paid.receivables.map(getLeaseBillingSlotKey));
+      const all = [...paid.receivables, ...scheduled.receivables.filter(row => !slots.has(getLeaseBillingSlotKey(row)))];
+      expect(all).toHaveLength(8);
+      expect(all.every(row => row.status === (row.dueDate < today ? "paid" : "open"))).toBe(true);
+      expect(all.filter(row => row.dueDate === "2026-04-01").map(row => row.outstandingAmount))
+        .toEqual(today === "2026-04-01" ? [1000, 100] : [0, 0]);
+      expect(paid.allocations).toEqual([]);
+      expect(paid.prepaymentReceipt).toBeNull();
+    }
+  });
+
   it("creates paid monthly rent and charge receivables before the next due date", () => {
     const receivables = generate(lease());
 
@@ -529,6 +552,18 @@ describe("amendment receivable schedule segments", () => {
     expect(result.removedReceivables).toEqual([]);
     expect(result.freshReceivables.map(r => r.id)).toEqual(["regenerated-charges"]);
     expect(result.nextReceivables.map(r => r.id)).toEqual(["allocated-future", "regenerated-charges"]);
+  });
+
+  it.each([50, -50])("keeps credited overdue bills without cash allocations (%i)", creditedAmount => {
+    const credited = receivable({
+      id: "credited", itemType: "charges", status: "overdue", allocatedAmount: 0,
+      cycleEndDate: "2026-07-31", creditedAmount, outstandingAmount: 1000 - creditedAmount,
+    });
+    const replacement = receivable({ itemType: "charges", cycleEndDate: credited.cycleEndDate });
+    const plan = reconcileActivatedAmendmentReceivables([credited], [replacement], "l1", "2026-07-01");
+    expect(plan.nextReceivables).toEqual([credited]);
+    expect(plan.removedReceivables).toEqual([]);
+    expect(plan.freshReceivables).toEqual([]);
   });
 
   it("does not double-bill a retained cycle when the lease due day changes", () => {

@@ -2,22 +2,16 @@ import type { Lease, LeaseUnitAssignment, Unit } from "@/types";
 import type { ReceivableItem } from "@/types/receivables";
 import type { CostAllocationResult, CostEntry, RecoveryType } from "@/types/costs";
 import { getCostRecognitionWindow, recognizeAmountForPeriod } from "@/lib/costRecognition";
+import { getRentFormulaSegmentStart } from "@/lib/leaseCycles";
+import { serviceStart } from "@/lib/leaseBillingCoverage";
+import { cycleDueDate } from "@/lib/leaseReceivables";
+import type { LeaseAmendment, LeaseAmendmentChange } from "@/types/amendments";
+import { periodCostSplits } from "@/lib/costPeriodSplits";
 import { splitCostRecovery } from "@/lib/costRecovery";
 import type { ChargesReconciliation } from "@/types/chargesReconciliation";
 import { localTodayISO } from "@/lib/calendarToday";
 import { getLeaseOccupancyEndDate } from "@/lib/occupancy";
 
-// ===== Date helpers (UTC, day granularity) =====
-function parseISO(d: string): Date {
-  const [y, m, day] = d.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, day));
-}
-function diffDaysInclusive(startISO: string, endISO: string): number {
-  const s = parseISO(startISO).getTime();
-  const e = parseISO(endISO).getTime();
-  if (e < s) return 0;
-  return Math.round((e - s) / 86400000) + 1;
-}
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -50,11 +44,53 @@ export interface ReconciliationCostLine {
 
 export interface ReconciliationBreakdown {
   window: ReconciliationWindow;
+  sourceVersions: {
+    lease: Record<string, string>;
+    currency: string;
+    formulas: Record<string, string>;
+    formulaChanges: Record<string, string>;
+    assignments: Record<string, string>;
+    costs: Record<string, string>;
+    allocations: Record<string, string>;
+  };
+  provisionsBilled: number;
   provisionsCollected: number;
+  debtorConflict: boolean;
   actualRecoverable: number;
+  /** Positive means billed in excess of costs, not necessarily overpaid. */
   delta: number;
-  /** Sign: positive => surplus (tenant overpaid). Negative => tenant owes more. */
   lines: ReconciliationCostLine[];
+}
+
+interface ReconciliationContext {
+  assignments: readonly LeaseUnitAssignment[];
+  units: readonly Unit[];
+  currencyCode?: string;
+  amendments?: readonly LeaseAmendment[];
+  amendmentChanges?: readonly LeaseAmendmentChange[];
+  history?: readonly (ChargesReconciliation & { serviceCoverage?: boolean })[];
+}
+
+function versions(rows: readonly { id: string; updatedAt: string }[]): Record<string, string> {
+  return Object.fromEntries(rows.map(row => [row.id, row.updatedAt]));
+}
+
+// Match charge_service_period in SQL. Old settlements took a whole provision
+// on its due date: don't split that same bill again at the migration boundary.
+function provisionPeriod(lease: Lease, bill: ReceivableItem, context?: ReconciliationContext): ReconciliationWindow {
+  const due = { start: bill.dueDate, end: bill.dueDate };
+  if (bill.origin !== "lease-schedule" || !lease.startDate) return due;
+  const month = bill.dueDate.slice(0, 7);
+  const monthEnd = cycleDueDate(bill.dueDate, 31);
+  const cycleEnd = bill.cycleEndDate ?? monthEnd;
+  const end = minISO(cycleEnd, getLeaseOccupancyEndDate(lease) ?? cycleEnd);
+  const anchor = getRentFormulaSegmentStart(lease, minISO(end, monthEnd),
+    context?.amendments ?? [], context?.amendmentChanges ?? []);
+  const start = serviceStart(month, anchor);
+  if (start > end || context?.history?.some(row => row.leaseId === lease.id && !row.serviceCoverage
+    && ((row.periodStart <= end && row.periodEnd >= start)
+      || (row.periodStart <= due.start && row.periodEnd >= due.end)))) return due;
+  return { start, end };
 }
 
 // ===== Lease-wide cost overview =====
@@ -95,12 +131,6 @@ export interface LeaseCostOverview {
 function maxISO(a: string, b: string) { return a > b ? a : b; }
 function minISO(a: string, b: string) { return a < b ? a : b; }
 
-function allocationWindow(alloc: CostAllocationResult, cost: CostEntry): { start: string; end: string } {
-  const recognitionWindow = getCostRecognitionWindow(cost);
-  const start = alloc.periodStart ?? recognitionWindow.start;
-  return { start, end: alloc.periodEnd ?? recognitionWindow.end ?? start };
-}
-
 /**
  * Compute every cost allocated to the units assigned to a lease (primary +
  * ancillary, including units added or removed via amendments), pro-rated by:
@@ -136,87 +166,25 @@ export function computeLeaseCostOverview(
     const addedByAmendment = a.startDate > leaseStart;
     const removedByAmendment = !!a.endDate && a.endDate < leaseEnd;
 
-    for (const alloc of allocations) {
-      if (alloc.unitId !== a.unitId) continue;
-      const cost = costEntries.find(c => c.id === alloc.costEntryId);
-      if (!cost || cost.status !== "active" || cost.recoveryType === "informational" || cost.unitId !== null) continue;
-      const { start: costStart, end: costEnd } = allocationWindow(alloc, cost);
-      if (!costStart || !costEnd) continue;
-      const totalDays = diffDaysInclusive(costStart, costEnd);
-      if (totalDays <= 0) continue;
-      const oStart = maxISO(costStart, aStart);
-      const oEnd = minISO(costEnd, aEnd);
-      if (oStart > oEnd) continue;
-      const overlapDays = diffDaysInclusive(oStart, oEnd);
-      if (overlapDays <= 0) continue;
-      const factor = overlapDays / totalDays;
-      lines.push({
-        costEntryId: cost.id,
-        costLabel: cost.label || cost.invoiceReference || "—",
-        recoveryType: alloc.recoveryType,
-        recoverablePercentage: cost.recoveryType === "partially-recoverable" ? cost.recoverablePercentage ?? 50 : null,
-        costFullAmount: cost.amount,
-        unitId: a.unitId,
-        unitLabel,
-        assignmentStart: aStart,
-        assignmentEnd: aEnd,
-        costPeriodStart: costStart,
-        costPeriodEnd: costEnd,
-        overlapDays,
-        totalDays,
-        proRataFactor: factor,
-        allocatedAmount: alloc.allocatedAmount,
-        recoverableAmount: alloc.recoverableAmount,
-        ownerBurdenAmount: alloc.ownerBurdenAmount,
-        proRatedAllocated: recognizeAmountForPeriod(alloc.allocatedAmount, costStart, costEnd, { start: oStart, end: oEnd }),
-        proRatedRecoverable: recognizeAmountForPeriod(alloc.recoverableAmount, costStart, costEnd, { start: oStart, end: oEnd }),
-        proRatedOwnerBurden: recognizeAmountForPeriod(alloc.ownerBurdenAmount, costStart, costEnd, { start: oStart, end: oEnd }),
-        addedByAmendment,
-        removedByAmendment,
-      });
-    }
-
-    // Unit-scoped costs bear 100% on their unit, even if stale allocation rows exist.
     for (const cost of costEntries) {
-      if (cost.unitId !== a.unitId) continue;
-      if (cost.status !== "active" || cost.recoveryType === "informational") continue;
-      const recognitionWindow = getCostRecognitionWindow(cost);
-      const costStart = recognitionWindow.start;
-      const costEnd = recognitionWindow.end ?? recognitionWindow.start;
-      if (!costStart || !costEnd) continue;
-      const totalDays = diffDaysInclusive(costStart, costEnd);
-      if (totalDays <= 0) continue;
-      const oStart = maxISO(costStart, aStart);
-      const oEnd = minISO(costEnd, aEnd);
-      if (oStart > oEnd) continue;
-      const overlapDays = diffDaysInclusive(oStart, oEnd);
-      if (overlapDays <= 0) continue;
-      const factor = overlapDays / totalDays;
-      const split = splitCostRecovery(cost.amount, cost.recoveryType, cost.recoverablePercentage);
-      lines.push({
-        costEntryId: cost.id,
-        costLabel: cost.label || cost.invoiceReference || "—",
-        recoveryType: cost.recoveryType,
-        recoverablePercentage: cost.recoveryType === "partially-recoverable" ? cost.recoverablePercentage ?? 50 : null,
-        costFullAmount: cost.amount,
-        unitId: a.unitId,
-        unitLabel,
-        assignmentStart: aStart,
-        assignmentEnd: aEnd,
-        costPeriodStart: costStart,
-        costPeriodEnd: costEnd,
-        overlapDays,
-        totalDays,
-        proRataFactor: factor,
-        allocatedAmount: cost.amount,
-        recoverableAmount: split.recoverableAmount,
-        ownerBurdenAmount: split.ownerBurdenAmount,
-        proRatedAllocated: recognizeAmountForPeriod(cost.amount, costStart, costEnd, { start: oStart, end: oEnd }),
-        proRatedRecoverable: recognizeAmountForPeriod(split.recoverableAmount, costStart, costEnd, { start: oStart, end: oEnd }),
-        proRatedOwnerBurden: recognizeAmountForPeriod(split.ownerBurdenAmount, costStart, costEnd, { start: oStart, end: oEnd }),
-        addedByAmendment,
-        removedByAmendment,
-      });
+      if (cost.unitId && cost.unitId !== a.unitId) continue;
+      if (lease.propertyId && cost.propertyId !== lease.propertyId) continue;
+      for (const row of periodCostSplits(cost, allocations, { start: aStart, end: aEnd }, true)) {
+        if (row.unitId !== a.unitId) continue;
+        lines.push({
+          ...row,
+          costEntryId: cost.id,
+          costLabel: cost.label || cost.invoiceReference || "—",
+          recoveryType: cost.recoveryType,
+          recoverablePercentage: cost.recoveryType === "partially-recoverable" ? cost.recoverablePercentage ?? 50 : null,
+          costFullAmount: cost.amount,
+          unitLabel,
+          assignmentStart: aStart,
+          assignmentEnd: aEnd,
+          addedByAmendment,
+          removedByAmendment,
+        });
+      }
     }
   }
 
@@ -249,20 +217,15 @@ export function computeLeaseCostOverview(
   };
 }
 
-/**
- * Compute the pro-rated recoverable amount for a single cost allocation against
- * a reconciliation window. The cost's recoverable amount is spread evenly
- * across the cost's full period; the window's overlap (in days) determines
- * the share counted in the reconciliation.
- */
+/** Include sibling rows when an invoice is split across units. */
 export function proRateAllocation(
   alloc: CostAllocationResult,
   cost: CostEntry,
   window: ReconciliationWindow,
+  siblings: readonly CostAllocationResult[] = [alloc],
 ): ReconciliationCostLine | null {
-  if (cost.status !== "active" || cost.recoveryType === "informational") return null;
-  const { start: costStart, end: costEnd } = allocationWindow(alloc, cost);
-  return proRateRecoverable(cost, alloc.recoverableAmount, costStart, costEnd, window);
+  return aggregateCostLine(cost, periodCostSplits(cost, siblings, window, true)
+    .filter(row => row.unitId === alloc.unitId));
 }
 
 function proRateRecoverable(
@@ -272,28 +235,24 @@ function proRateRecoverable(
   costEnd: string,
   window: ReconciliationWindow,
 ): ReconciliationCostLine | null {
-  if (!costStart || !costEnd) return null;
-  const totalDays = diffDaysInclusive(costStart, costEnd);
-  if (totalDays <= 0) return null;
+  if (!costStart || !costEnd || recoverableAmount <= 0) return null;
+  return aggregateCostLine(cost, periodCostSplits(cost, [], window, true));
+}
 
-  const overlapStart = costStart > window.start ? costStart : window.start;
-  const overlapEnd = costEnd < window.end ? costEnd : window.end;
-  const overlapDays = overlapStart > overlapEnd ? 0 : diffDaysInclusive(overlapStart, overlapEnd);
-  if (overlapDays <= 0) return null;
-
-  const factor = overlapDays / totalDays;
-  const proRated = recognizeAmountForPeriod(recoverableAmount, costStart, costEnd, { start: overlapStart, end: overlapEnd });
-
+// Legacy callers without lease assignments return one line per template.
+function aggregateCostLine(cost: CostEntry, rows: ReturnType<typeof periodCostSplits>): ReconciliationCostLine | null {
+  if (!rows.length) return null;
+  const totalDays = rows.reduce((sum, row) => sum + row.totalDays, 0);
+  const overlapDays = rows.reduce((sum, row) => sum + row.overlapDays, 0);
   return {
     costEntryId: cost.id,
     label: cost.label || cost.invoiceReference || "—",
-    costPeriodStart: costStart,
-    costPeriodEnd: costEnd,
-    fullRecoverable: recoverableAmount,
-    overlapDays,
-    totalDays,
-    proRataFactor: factor,
-    proRatedRecoverable: proRated,
+    costPeriodStart: rows[0].costPeriodStart,
+    costPeriodEnd: rows[rows.length - 1].costPeriodEnd,
+    fullRecoverable: round2(rows.reduce((sum, row) => sum + row.recoverableAmount, 0)),
+    overlapDays, totalDays,
+    proRataFactor: overlapDays / totalDays,
+    proRatedRecoverable: round2(rows.reduce((sum, row) => sum + row.proRatedRecoverable, 0)),
   };
 }
 
@@ -301,11 +260,11 @@ function proRateRecoverable(
  * Compute a full reconciliation for the lease over the given window.
  * Pure — does not mutate state.
  *
- *  - `provisionsCollected` = sum of `charges` receivables actually paid
- *    (allocatedAmount) whose dueDate falls inside the window for the lease.
+ *  - Signed bills include provision credits, but never an earlier settlement.
+ *    Collections are informational: unpaid provisions remain collectible.
  *  - `actualRecoverable` = sum of pro-rated recoverable amounts for every unit
  *    assigned to the lease across the window.
- *  - `delta` = provisionsCollected − actualRecoverable. Positive => surplus.
+ *  - `delta` = provisionsBilled - actualRecoverable. Positive => surplus.
  */
 export function computeReconciliation(
   lease: Lease,
@@ -313,22 +272,53 @@ export function computeReconciliation(
   receivables: ReceivableItem[],
   allocations: CostAllocationResult[],
   costEntries: CostEntry[],
-  context?: { assignments: readonly LeaseUnitAssignment[]; units: readonly Unit[] },
+  context?: ReconciliationContext,
 ): ReconciliationBreakdown {
-  const provisionsCollected = round2(
-    receivables
-      .filter(r =>
-        r.leaseId === lease.id
-        && r.itemType === "charges"
-        && r.dueDate >= window.start
-        && r.dueDate <= window.end,
-      )
-      .reduce((sum, r) => sum + r.allocatedAmount, 0),
-  );
+  const debtor = lease.billingTenantId ?? lease.primaryTenantId;
+  let debtorConflict = !debtor;
+  let provisionsBilled = 0;
+  let provisionsCollected = 0;
+  for (const bill of receivables) {
+    if (bill.leaseId !== lease.id || bill.itemType !== "charges"
+      || bill.status === "cancelled" || bill.status === "written-off"
+      || (context?.currencyCode && bill.currencyCode !== context.currencyCode)) continue;
+    const { start, end } = provisionPeriod(lease, bill, context);
+    if (start > window.end || end < window.start) continue;
+    if (bill.tenantId !== debtor) debtorConflict = true;
+    const amount = bill.expectedAmount ?? (bill.allocatedAmount + (bill.creditedAmount ?? 0) + (bill.outstandingAmount ?? 0));
+    // Difference of cumulative cents conserves both totals across adjacent windows.
+    provisionsBilled += recognizeAmountForPeriod(amount, start, end, window);
+    provisionsCollected += recognizeAmountForPeriod(bill.allocatedAmount, start, end, window);
+  }
+  provisionsBilled = round2(provisionsBilled);
+  provisionsCollected = round2(provisionsCollected);
+
+  // Include the complete candidate set, even invoices currently yielding no
+  // line and sibling allocations used to apportion fractional cents.
+  const assignments = context?.assignments.filter(row => row.leaseId === lease.id) ?? [];
+  const unitIds = new Set(assignments.length ? assignments.map(row => row.unitId) : [lease.unitId]);
+  const costs = costEntries.filter(cost =>
+    (!lease.propertyId || cost.propertyId === lease.propertyId)
+    && (!context?.currencyCode || cost.currencyCode === context.currencyCode)
+    && cost.status === "active" && cost.recoveryType !== "informational"
+    && (!cost.unitId || unitIds.has(cost.unitId)));
+  const shared = new Set(costs.filter(cost => !cost.unitId).map(cost => cost.id));
+  const applied = context?.amendments?.filter(row => row.leaseId === lease.id
+    && ["active", "ended", "terminated"].includes(row.status)) ?? [];
+  const appliedIds = new Set(applied.map(row => row.id));
+  const formulaChanges = context?.amendmentChanges?.filter(row =>
+    row.fieldName === "rentFormula" && appliedIds.has(row.amendmentId)) ?? [];
+  const formulaIds = new Set(formulaChanges.map(row => row.amendmentId));
+  const sourceVersions = {
+    lease: versions([lease]), currency: context?.currencyCode ?? "EUR",
+    formulas: versions(applied.filter(row => formulaIds.has(row.id))), formulaChanges: versions(formulaChanges),
+    assignments: versions(assignments), costs: versions(costs),
+    allocations: versions(allocations.filter(row => shared.has(row.costEntryId) && row.propertyId === lease.propertyId)),
+  };
 
   const lines: ReconciliationCostLine[] = [];
-  if (context?.assignments.some(assignment => assignment.leaseId === lease.id)) {
-    const overview = computeLeaseCostOverview(lease, context.assignments, context.units, allocations, costEntries, {
+  if (context && assignments.length) {
+    const overview = computeLeaseCostOverview(lease, assignments, context.units, allocations, costs, {
       windowOverride: window, todayISO: window.end,
     });
     for (const row of overview.lines) {
@@ -351,12 +341,12 @@ export function computeReconciliation(
     for (const alloc of allocations) {
       if (alloc.unitId !== lease.unitId) continue;
       if (alloc.recoverableAmount <= 0) continue;
-      const cost = costEntries.find(c => c.id === alloc.costEntryId);
+      const cost = costs.find(c => c.id === alloc.costEntryId);
       if (!cost || cost.unitId !== null) continue;
-      const line = proRateAllocation(alloc, cost, window);
+      const line = proRateAllocation(alloc, cost, window, allocations);
       if (line && line.proRatedRecoverable > 0) lines.push(line);
     }
-    for (const cost of costEntries) {
+    for (const cost of costs) {
       if (cost.unitId !== lease.unitId || cost.status !== "active") continue;
       const recoverable = splitCostRecovery(cost.amount, cost.recoveryType, cost.recoverablePercentage).recoverableAmount;
       if (recoverable <= 0) continue;
@@ -367,9 +357,9 @@ export function computeReconciliation(
   }
 
   const actualRecoverable = round2(lines.reduce((s, l) => s + l.proRatedRecoverable, 0));
-  const delta = round2(provisionsCollected - actualRecoverable);
+  const delta = round2(provisionsBilled - actualRecoverable);
 
-  return { window, provisionsCollected, actualRecoverable, delta, lines };
+  return { window, sourceVersions, provisionsBilled, provisionsCollected, debtorConflict, actualRecoverable, delta, lines };
 }
 
 /**

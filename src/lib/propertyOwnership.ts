@@ -1,8 +1,8 @@
-import type { CostEntry, AllocationRule } from "@/types/costs";
+import type { CostEntry, AllocationRule, CostAllocationResult } from "@/types/costs";
 import type { Property, Unit } from "@/types";
 import { DEFAULT_MILLIEME_KEY, getUnitMillieme } from "@/types";
 import { Decimal } from "./decimal.ts";
-import { prorateMoney } from "@/lib/money";
+import { prorateMoney, roundMoney } from "@/lib/money";
 
 export { roundMoney } from "@/lib/money";
 
@@ -55,23 +55,53 @@ export function getManagedOwnershipShare(
   };
 }
 
+type OwnershipRule = Pick<AllocationRule, "method" | "milliemeAllocationMode" | "shareKey">;
+
+export function costOwnershipKey(rule?: OwnershipRule): string {
+  return rule?.method === "millieme" && rule.milliemeAllocationMode === "absolute"
+    ? rule.shareKey || DEFAULT_MILLIEME_KEY : DEFAULT_MILLIEME_KEY;
+}
+
+type CostBasisInput = Pick<CostEntry, "amount" | "propertyId" | "unitId"> &
+  Partial<Pick<CostEntry, "allocationRuleId" | "id" | "ownerBasis" | "startDate">>;
+
+/** Only explicit invoice changes can select a new basis, not edits to the building or rule. */
+export function savedCostBasis(cost: CostBasisInput) {
+  const basis = cost.ownerBasis;
+  return basis && !cost.unitId && cost.propertyId === basis.propertyId &&
+    cost.allocationRuleId === basis.ruleId && cost.startDate === basis.startDate &&
+    Math.round(cost.amount * 100) === basis.invoiceCents ? basis : null;
+}
+
 export function getEffectivePropertyCostAmount(
-  costEntry: Pick<CostEntry, "amount" | "propertyId" | "unitId">,
+  costEntry: CostBasisInput,
   property: Pick<Property, "isPartiallyOwned" | "milliemeBase"> | null | undefined,
   units: readonly Pick<Unit, "propertyId" | "milliemeShares">[],
-  key: string = DEFAULT_MILLIEME_KEY,
+  rule?: OwnershipRule | string,
+  allocations?: readonly CostAllocationResult[],
 ): number {
+  const basis = savedCostBasis(costEntry);
+  if (basis) return basis.ownerCents / 100;
   if (costEntry.unitId || !property?.isPartiallyOwned) return costEntry.amount;
+  // Older snapshots may carry the saved owner splits but no rule catalogue.
+  // Those amounts already include ownership; never multiply them by general.
+  if (!rule && costEntry.allocationRuleId && allocations) {
+    const rows = allocations.filter(a => a.costEntryId === costEntry.id && a.propertyId === costEntry.propertyId);
+    if (rows.length) return Math.min(costEntry.amount, roundMoney(rows.reduce((sum, a) => sum + a.allocatedAmount, 0)));
+  }
+  const key = typeof rule === "string" ? rule : costOwnershipKey(rule);
   const ownership = getManagedOwnershipShare(property, units, costEntry.propertyId, key);
-  return prorateMoney(costEntry.amount, ownership.ownedShares, ownership.base);
+  return prorateMoney(costEntry.amount, Math.min(ownership.base, ownership.ownedShares), ownership.base);
 }
 
 export function getAllocationBaseAmount(
-  costEntry: Pick<CostEntry, "amount" | "propertyId" | "unitId">,
+  costEntry: CostBasisInput,
   rule: Pick<AllocationRule, "method" | "milliemeAllocationMode">,
   property: Pick<Property, "isPartiallyOwned" | "milliemeBase"> | null | undefined,
   units: readonly Pick<Unit, "propertyId" | "milliemeShares">[],
 ): number {
+  const basis = savedCostBasis(costEntry);
+  if (basis) return basis.absolute ? costEntry.amount : basis.ownerCents / 100;
   if (costEntry.unitId || !property?.isPartiallyOwned) return costEntry.amount;
   if (rule.method === "millieme" && rule.milliemeAllocationMode === "absolute") {
     return costEntry.amount;

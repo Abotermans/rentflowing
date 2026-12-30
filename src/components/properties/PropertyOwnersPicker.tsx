@@ -1,8 +1,8 @@
+import { FormField } from "@/components/shared/FormField";
 import { useMemo, useState } from "react";
 import { Check, ChevronDown, Plus, X, Building2, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Dialog, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
@@ -77,7 +77,7 @@ export function PropertyOwnersPicker({ selectedIds, onChange }: Props) {
           <Button
             variant="outline"
             role="combobox"
-            className={cn("w-full justify-between gap-2 font-normal", selected.length === 0 && "text-muted-foreground")}
+            className={cn("h-9 w-fit max-w-full justify-between gap-3 px-3 font-normal", selected.length === 0 && "text-muted-foreground")}
           >
             <span className="truncate">
               {selected.length === 0
@@ -87,13 +87,12 @@ export function PropertyOwnersPicker({ selectedIds, onChange }: Props) {
             <ChevronDown className="h-4 w-4 opacity-50 shrink-0" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-[--radix-popover-trigger-width] p-0" align="start">
+        <PopoverContent className="w-72 max-w-[calc(100vw-2rem)] p-0" align="start">
           <Command shouldFilter>
             <CommandInput
               value={search}
               onValueChange={setSearch}
               placeholder={t("propertyOwners.searchPlaceholder")}
-              className="h-9"
             />
             <CommandList className="max-h-64">
               <CommandEmpty>
@@ -159,12 +158,10 @@ export function PropertyOwnersPicker({ selectedIds, onChange }: Props) {
             <DialogTitle>{t("propertyOwners.createTitle")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
-            <div>
-              <Label htmlFor="po-name">{t("propertyOwners.name")} *</Label>
+            <FormField htmlFor="po-name" label={t("propertyOwners.name")} required>
               <Input id="po-name" value={newName} onChange={e => setNewName(e.target.value)} autoFocus />
-            </div>
-            <div>
-              <Label>{t("propertyOwners.type")} *</Label>
+            </FormField>
+            <FormField label={t("propertyOwners.type")} required>
               <Select value={newType} onValueChange={v => setNewType(v as PropertyOwnerType)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -172,7 +169,7 @@ export function PropertyOwnersPicker({ selectedIds, onChange }: Props) {
                   <SelectItem value="corporation">{t("propertyOwners.type.corporation")}</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" disabled={creating} onClick={() => setCreateOpen(false)}>{t("action.cancel")}</Button>

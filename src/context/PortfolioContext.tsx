@@ -19,7 +19,7 @@ interface PortfolioContextValue {
   loading: boolean;
   error: string | null;
   switchPortfolio: (id: string) => void;
-  refresh: () => Promise<void>;
+  refresh: (selectId?: string) => Promise<void>;
 }
 
 const PortfolioContext = createContext<PortfolioContextValue | undefined>(undefined);
@@ -53,7 +53,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const activeUserId = useRef(userId);
   activeUserId.current = userId;
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (selectId?: string) => {
     if (userId !== activeUserId.current) {
       throw new Error("Portfolio load was superseded by an account change.");
     }
@@ -86,6 +86,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           role: row.role,
         } : null)
         .filter(Boolean) as Portfolio[];
+      if (selectId && !list.some(portfolio => portfolio.id === selectId)) {
+        throw new Error("The requested portfolio is not in your membership list.");
+      }
     } catch (loadError) {
       if (requestId !== loadId.current || userId !== activeUserId.current) {
         throw new Error("Portfolio load was superseded by an account change.");
@@ -100,7 +103,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     if (requestId !== loadId.current || userId !== activeUserId.current) {
       throw new Error("Portfolio load was superseded by an account change.");
     }
-    const stored = storedPortfolioId(userId);
+    const stored = selectId ?? storedPortfolioId(userId);
     const recentPortfolioId = stored && list.some((p) => p.id === stored) ? stored : null;
     let preferredPortfolioId: string | null = null;
     if (!recentPortfolioId && list.length > 1) {

@@ -1,3 +1,4 @@
+import { UiText } from "@/i18n/UiText";
 import React, { createContext, useContext, useState, useCallback, useMemo } from "react";
 import { Locale, TranslationKey, getTranslation } from "@/i18n/translations";
 import { usePortfolio } from "@/context/PortfolioContext";
@@ -45,6 +46,7 @@ function getInitialHiddenModules(): Set<string> {
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const { currentPortfolio } = usePortfolio();
   const [locale, setLocaleState] = useState<Locale>(getInitialLocale);
+  React.useEffect(() => { document.documentElement.lang = locale; }, [locale]);
   const receivableLeadDays = currentPortfolio?.receivable_lead_days ?? 15;
   const [hiddenModules, setHiddenModulesState] = useState<Set<string>>(getInitialHiddenModules);
 
@@ -71,7 +73,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     [locale, setLocale, t, receivableLeadDays, hiddenModules, isModuleHidden, setModuleHidden],
   );
 
-  return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
+  return <SettingsContext.Provider value={value}><UiText.Provider value={t}>{children}</UiText.Provider></SettingsContext.Provider>;
 }
 
 export function useSettings() {

@@ -8,6 +8,9 @@ import { isAncillaryUnitType } from "../../types/index.ts";
 import { isReceivableOutstanding } from "../../types/receivables.ts";
 import { propertyBusinessDateISO } from "../businessTimeZone.ts";
 import { isISOCalendarDate } from "../dateValidation.ts";
+import { incompatibleBillingRows, indexationBillingError, isCycleBoundary } from "../leaseBillingCoverage.ts";
+import { getRentFormulaSegmentStart } from "../leaseCycles.ts";
+import { compareAmendments } from "../amendmentOrder.ts";
 
 /**
  * Validate an amendment before activation. Simulates the resulting lease state and
@@ -40,6 +43,9 @@ export function validateAmendment(
     blockers.push({ code: "AMD_LEASE_MISSING", message: "Lease no longer exists" });
     return blocked(blockers);
   }
+  if (lease.lifecycleStage === "pending-signature") {
+    blockers.push({ code: "AMD_UNSIGNED", message: "Sign the lease before applying an amendment." });
+  }
   if (lease.lifecycleStage === "draft") {
     blockers.push({
       code: "AMD_LEASE_DRAFT",
@@ -59,6 +65,15 @@ export function validateAmendment(
   const today = businessDate ?? propertyBusinessDateISO(
     s.properties?.find(candidate => candidate.id === lease.propertyId),
   );
+  // A new draft preview does not have its final sequence number yet.
+  const candidate = amendment.amendmentNumber ? amendment : { ...amendment, amendmentNumber: Number.MAX_SAFE_INTEGER };
+  if (amendment.effectiveDate && amendment.effectiveDate <= today) {
+    const earlier = s.amendments.find(other => other.leaseId === lease.id && other.status === "scheduled"
+      && other.id !== amendment.id && compareAmendments(other, candidate) < 0);
+    if (earlier) {
+      blockers.push({ code: "AMD_PREDECESSOR", message: `Resolve scheduled amendment #${earlier.amendmentNumber} first.` });
+    }
+  }
   if (amendment.effectiveDate && amendment.effectiveDate < today) {
     warnings.push({
       code: "AMD_EFFECTIVE_IN_PAST",
@@ -69,7 +84,7 @@ export function validateAmendment(
 
   if (amendment.effectiveDate && s.amendments.some(other =>
     other.id !== amendment.id && other.leaseId === lease.id && other.status === "active"
-      && other.effectiveDate > amendment.effectiveDate,
+      && compareAmendments(other, candidate) > 0,
   )) {
     blockers.push({
       code: "AMD_BEFORE_ACTIVE", message: "The effective date cannot precede the amendment currently in force.",
@@ -246,6 +261,7 @@ export function validateAmendment(
     } else if (c.fieldName === "indexationSettings") {
       const v = c.newValue as {
         indexationEnabled?: boolean;
+        indexationBaseDate?: string | null;
         indexationBaseIndex?: number | null;
         indexationCurrentIndex?: number | null;
         indexationCapPercent?: number | null;
@@ -261,6 +277,16 @@ export function validateAmendment(
         }
         if (v.indexationCapPercent != null && !validAmount(v.indexationCapPercent)) {
           blockers.push({ code: "AMD_INVALID_INDEXATION", field: "indexationCapPercent", message: "Indexation cap cannot be negative" });
+        }
+        const terms = { ...lease, ...v };
+        const error = indexationBillingError(terms, eff);
+        if (error) {
+          const missing = (["indexationBaseIndex", "indexationCurrentIndex"] as const).filter(field => terms[field] == null);
+          if (missing.length) {
+            for (const field of missing) blockers.push({ code: "AMD_INVALID_INDEXATION", field, message: error });
+          } else if (!blockers.some(issue => issue.code === "AMD_INVALID_INDEXATION")) {
+            blockers.push({ code: "AMD_INVALID_INDEXATION", message: error });
+          }
         }
       }
     } else if (c.fieldName === "baseMonthlyRentTotal") {
@@ -403,19 +429,31 @@ export function validateAmendment(
     });
   }
 
-  if (changes.some(change => change.fieldName === "rentFormula")) {
-    const crossingCycles = s.receivableItems.filter(ri =>
-      ri.leaseId === lease.id &&
-      ri.origin === "lease-schedule" &&
-      (ri.itemType === "rent" || ri.itemType === "charges") &&
-      ri.dueDate < eff &&
-      !!ri.cycleEndDate && ri.cycleEndDate >= eff &&
-      ri.status !== "cancelled" && ri.status !== "written-off",
+  const formula = changes.find(change => change.fieldName === "rentFormula");
+  if (formula && Number.isInteger(Number(formula.newValue)) && Number(formula.newValue) > 0) {
+    // Project the billing boundary even when the earlier invoice has not been issued yet.
+    const prior = s.amendments.filter(other => other.leaseId === lease.id &&
+      other.id !== amendment.id && other.status === "scheduled" && other.effectiveDate < eff)
+      .sort((a, b) => compareAmendments(b, a))
+      .map(other => ({ date: other.effectiveDate, change: s.amendmentChanges?.find(
+        change => change.amendmentId === other.id && change.fieldName === "rentFormula",
+      ) })).find(entry => entry.change);
+    const anchor = prior?.date ?? getRentFormulaSegmentStart(lease, eff, s.amendments, s.amendmentChanges ?? []);
+    const months = Number(prior?.change?.newValue ?? lease.rentFormula);
+    const crossingCycles = incompatibleBillingRows(
+      { ...lease, rentFormula: Number(formula.newValue) as typeof lease.rentFormula },
+      eff, eff, s.receivableItems, new Set(s.allocations?.map(item => item.receivableItemId)),
     );
     if (crossingCycles.length > 0) {
       blockers.push({
         code: "AMD_FORMULA_CROSSES_BILLED_CYCLE",
         message: `${crossingCycles.length} existing billed receivable(s) cover the new formula's effective date. Move the effective date after the billed cycle or reconcile those receivables before changing the formula`,
+      });
+    } else if (Number.isInteger(months) && months > 0 && !isCycleBoundary(eff, anchor, months)) {
+      blockers.push({
+        code: "AMD_FORMULA_CROSSES_BILLED_CYCLE",
+        field: "effectiveDate",
+        message: "The new formula must start on a billing cycle boundary. Move the effective date to the start of the next cycle.",
       });
     }
   }
@@ -423,7 +461,7 @@ export function validateAmendment(
   const allocatedFuture = s.receivableItems.filter(
     ri => ri.leaseId === lease.id &&
           ri.dueDate >= eff &&
-          ri.allocatedAmount > 0,
+          (ri.allocatedAmount > 0 || (ri.creditedAmount ?? 0) !== 0),
   );
   if (allocatedFuture.length > 0) {
     warnings.push({

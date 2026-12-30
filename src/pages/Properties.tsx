@@ -1,3 +1,8 @@
+import { formatPercent } from "@/lib/formatters";
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState } from "react";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
@@ -12,12 +17,12 @@ import { Switch } from "@/components/ui/switch";
 import { MultiSelectFilter } from "@/components/ui/multi-select-filter";
 import { PROPERTY_TYPE_ICONS, PROPERTY_STATUS_ICONS, COUNTRY_ICON } from "@/lib/filterIcons";
 import { Tag, CircleCheck, User } from "lucide-react";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Building2, Plus, Pencil, Search } from "lucide-react";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Building2, Pencil } from "lucide-react";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { FormField } from "@/components/shared/FormField";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { Property } from "@/types";
 import { useToast } from "@/hooks/use-toast";
 import { getCountryName, getPropertyTypeLabel } from "@/lib/formatters";
@@ -86,7 +91,7 @@ export default function Properties() {
     propertyOwners, getOwnersForProperty,
   } = useAppData();
   const { toast } = useToast();
-  const { t } = useSettings();
+  const { t, locale: uiLocale } = useSettings();
   const canWrite = usePortfolioWriteAccess();
   const navigate = useNavigate();
   const integrityState = useIntegrityState();
@@ -224,14 +229,7 @@ export default function Properties() {
 
   const ownerNamesByProperty = (pid: string) => getOwnersForProperty(pid).map(o => o.name);
   const filtered = properties.filter(p => {
-    const q = search.toLowerCase();
-    const ownerNames = ownerNamesByProperty(p.id);
-    const matchesSearch = !q
-      || p.name.toLowerCase().includes(q)
-      || p.referenceCode.toLowerCase().includes(q)
-      || p.city.toLowerCase().includes(q)
-      || (p.ownerName || "").toLowerCase().includes(q)
-      || ownerNames.some(n => n.toLowerCase().includes(q));
+    const matchesSearch = matchesRecord(search, p.name, p.referenceCode, p.city, p.ownerName, ...ownerNamesByProperty(p.id), p.address1);
     const matchesType = filterType.length === 0 || filterType.includes(p.propertyType);
     const matchesStatus = filterStatus.length === 0 || filterStatus.includes(p.status);
     const matchesCountry = filterCountry.length === 0 || filterCountry.includes(p.countryCode);
@@ -262,22 +260,13 @@ export default function Properties() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("properties.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("properties.add")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("properties.title")}
+        search={search} onSearch={setSearch} placeholder={t("properties.searchPlaceholder")}
+        action={t("properties.add")} onAdd={canWrite ? openAdd : undefined} />
 
       {/* Filters */}
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
           <MultiSelectFilter
             label={t("properties.country")}
             icon={COUNTRY_ICON}
@@ -314,18 +303,24 @@ export default function Properties() {
             options={propertyOwners.map(o => ({ value: o.id, label: o.name, icon: o.type === "corporation" ? Building2 : User }))}
           />
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("properties.title").toLowerCase()}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "table.property" : "properties.title").toLowerCase()}
         </span>
       </div>
 
       {properties.length === 0 ? (
         <EmptyState icon={Building2} title={t("properties.empty")} description={t("properties.emptyDesc")} actionLabel={canWrite ? t("properties.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterType([]);
+          setFilterStatus([]);
+          setFilterCountry([]);
+          setFilterOwner([]);
+        }} />
       ) : (
         <Card>
-          <Table>
+          <RecordTable summary={["name", "status", "city", "reference"]}>
             <TableHeader>
               <TableRow>
                 <SortableTableHead sortKey="reference" sort={sort} onSort={toggle}>{t("properties.reference")}</SortableTableHead>
@@ -346,7 +341,7 @@ export default function Properties() {
                 return (
                   <TableRow key={p.id} className="cursor-pointer" onClick={() => navigate(`/properties/${p.id}`)}>
                     <TableCell className="text-muted-foreground font-mono text-xs">{p.referenceCode}</TableCell>
-                    <TableCell className="text-muted-foreground">{p.name}</TableCell>
+                    <TableCell className="text-muted-foreground"><Link to={`/properties/${p.id}`} onClick={e => e.stopPropagation()} className="font-medium hover:text-primary">{p.name}</Link></TableCell>
                     <TableCell className="text-muted-foreground">{p.city}</TableCell>
                     <TableCell className="text-muted-foreground">{getCountryName(p.countryCode)}</TableCell>
                     <TableCell className="text-muted-foreground">{getPropertyTypeLabel(p.propertyType)}</TableCell>
@@ -366,7 +361,7 @@ export default function Properties() {
                     <TableCell><StatusBadge status={p.status} /></TableCell>
                     {canWrite && <TableCell className="text-right" onClick={e => e.stopPropagation()}>
                       <div className="flex justify-end gap-1">
-                        <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${p.name}`} title={`Edit ${p.name}`} onClick={() => openEdit(p)}><Pencil className="h-3.5 w-3.5" /></Button>
+                        <Button variant="ghost" size="icon" aria-label={`Edit ${p.name}`} title={`Edit ${p.name}`} onClick={() => openEdit(p)}><Pencil className="h-3.5 w-3.5" /></Button>
                         <DeleteDialog entityType="property" entityId={p.id} entityLabel="property" onDelete={handleDelete} />
                       </div>
                     </TableCell>}
@@ -374,21 +369,21 @@ export default function Properties() {
                 );
               })}
             </TableBody>
-          </Table>
+          </RecordTable>
           <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </Card>
       )}
 
       {/* Property Form Dialog */}
       <Dialog open={canWrite && open} onOpenChange={setOpen}>
-        <DialogContent>
+        <DialogContent size="large">
           <DialogHeader>
             <DialogTitle>{editing ? t("properties.edit") : t("properties.add")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <FormField htmlFor="name" label={t("properties.name")} required error={requiredError("name")}>
-                <Input id="name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder="Property name" aria-invalid={showRequired("name")} />
+                <Input id="name" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} placeholder={t("properties.name")} aria-invalid={showRequired("name")} />
               </FormField>
               <FormField htmlFor="ref" label={t("properties.reference")} required error={requiredError("referenceCode")}>
                 <Input id="ref" value={form.referenceCode} onChange={e => setForm(f => ({ ...f, referenceCode: e.target.value }))} placeholder="e.g. PAR-001" aria-invalid={showRequired("referenceCode")} />
@@ -398,27 +393,51 @@ export default function Properties() {
               <Label>{t("properties.owners")}</Label>
               <PropertyOwnersPicker selectedIds={formOwnerIds} onChange={setFormOwnerIds} />
             </div>
-            <FormField htmlFor="addr1" label={t("properties.addressLine1")} required error={requiredError("address1")}>
-              <Input id="addr1" value={form.address1} onChange={e => setForm(f => ({ ...f, address1: e.target.value }))} placeholder="Street address" aria-invalid={showRequired("address1")} />
-            </FormField>
-            <div>
-              <Label htmlFor="addr2">{t("properties.addressLine2")}</Label>
-              <Input id="addr2" value={form.address2} onChange={e => setForm(f => ({ ...f, address2: e.target.value }))} placeholder="Building, floor, etc." />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <FormField htmlFor="city" label={t("properties.city")} required error={requiredError("city")}>
-                <Input id="city" value={form.city} onChange={e => setForm(f => ({ ...f, city: e.target.value }))} placeholder="City" aria-invalid={showRequired("city")} />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("properties.propertyType")} required>
+                <Select value={form.propertyType} onValueChange={v => setForm(f => ({ ...f, propertyType: v as Property["propertyType"] }))}>
+                  <SelectTrigger aria-label={t("properties.propertyType")}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="residential">{t("properties.residential")}</SelectItem>
+                    <SelectItem value="commercial">{t("properties.commercial")}</SelectItem>
+                    <SelectItem value="mixed-use">{t("properties.mixedUse")}</SelectItem>
+                  </SelectContent>
+                </Select>
               </FormField>
-              <div>
-                <Label htmlFor="postal">{t("properties.postalCode")}</Label>
-                <Input id="postal" value={form.postalCode} onChange={e => setForm(f => ({ ...f, postalCode: e.target.value }))} placeholder="Postal code" />
-              </div>
+              <FormField label={t("filter.status")}>
+                <Select value={form.status} onValueChange={v => setForm(f => ({ ...f, status: v as "active" | "inactive" }))}>
+                  <SelectTrigger aria-label={t("filter.status")}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="active"><StatusBadge status="active" /></SelectItem>
+                    <SelectItem value="inactive"><StatusBadge status="inactive" /></SelectItem>
+                  </SelectContent>
+                </Select>
+                <StatusTransitionAlert validation={propertyStatusValidation} />
+              </FormField>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label htmlFor="region">{t("properties.region")}</Label>
+            <FormField htmlFor="desc" label={t("properties.description")}>
+              <Textarea id="desc" value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={2} />
+            </FormField>
+
+            <h3 className="border-t pt-4 font-semibold">{t("properties.address")}</h3>
+            <FormField htmlFor="addr1" label={t("properties.addressLine1")} required error={requiredError("address1")}>
+              <Input id="addr1" value={form.address1} onChange={e => setForm(f => ({ ...f, address1: e.target.value }))} autoComplete="address-line1" aria-invalid={showRequired("address1")} />
+            </FormField>
+            <FormField htmlFor="addr2" label={t("properties.addressLine2")}>
+              <Input id="addr2" value={form.address2} onChange={e => setForm(f => ({ ...f, address2: e.target.value }))} autoComplete="address-line2" />
+            </FormField>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField htmlFor="city" label={t("properties.city")} required error={requiredError("city")}>
+                <Input id="city" value={form.city} onChange={e => setForm(f => ({ ...f, city: e.target.value }))} autoComplete="address-level2" aria-invalid={showRequired("city")} />
+              </FormField>
+              <FormField htmlFor="postal" label={t("properties.postalCode")}>
+                <Input id="postal" value={form.postalCode} onChange={e => setForm(f => ({ ...f, postalCode: e.target.value }))} autoComplete="postal-code" />
+              </FormField>
+            </div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField htmlFor="region" label={t("properties.region")}>
                 <Input id="region" value={form.regionOrState} onChange={e => setForm(f => ({ ...f, regionOrState: e.target.value }))} />
-              </div>
+              </FormField>
               <FormField label={t("properties.country")} required error={requiredError("countryCode")}>
                 <Select value={form.countryCode} onValueChange={handleCountryChange}>
                   <SelectTrigger aria-invalid={showRequired("countryCode")}><SelectValue /></SelectTrigger>
@@ -430,55 +449,30 @@ export default function Properties() {
                 </Select>
               </FormField>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("properties.propertyType")} *</Label>
-                <Select value={form.propertyType} onValueChange={v => setForm(f => ({ ...f, propertyType: v as Property["propertyType"] }))}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="residential">{t("properties.residential")}</SelectItem>
-                    <SelectItem value="commercial">{t("properties.commercial")}</SelectItem>
-                    <SelectItem value="mixed-use">{t("properties.mixedUse")}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div>
-                <Label>{t("filter.status")}</Label>
-                <Select value={form.status} onValueChange={v => setForm(f => ({ ...f, status: v as "active" | "inactive" }))}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="active"><StatusBadge status="active" /></SelectItem>
-                    <SelectItem value="inactive"><StatusBadge status="inactive" /></SelectItem>
-                  </SelectContent>
-                </Select>
-                <StatusTransitionAlert validation={propertyStatusValidation} />
-              </div>
-            </div>
-            <div className="grid grid-cols-3 gap-4">
+            <h3 className="border-t pt-4 font-semibold">{t("detail.localSettings")}</h3>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <Label>{t("properties.currency")} *</Label>
                 <Select value={form.currencyCode} disabled={currencyLocked} onValueChange={v => setForm(f => ({ ...f, currencyCode: v }))}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger aria-label={t("properties.currency")}><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {SUPPORTED_CURRENCIES.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
                   </SelectContent>
                 </Select>
                 {currencyLocked && <p className="mt-1 text-xs text-muted-foreground">{t("properties.currencyLocked")}</p>}
               </div>
-              <div>
-                <Label>{t("properties.locale")}</Label>
-                <Input value={form.locale} onChange={e => setForm(f => ({ ...f, locale: e.target.value }))} placeholder="e.g. fr-FR" />
-              </div>
-              <div>
-                <Label>{t("properties.measurement")}</Label>
+              <FormField label={t("properties.locale")}>
+                <Input value={form.locale} onChange={e => setForm(f => ({ ...f, locale: e.target.value }))} placeholder="fr-BE" aria-label={t("properties.locale")} />
+              </FormField>
+              <FormField label={t("properties.measurement")}>
                 <Select value={form.measurementSystem} onValueChange={v => setForm(f => ({ ...f, measurementSystem: v as "metric" | "imperial" }))}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger aria-label={t("properties.measurement")}><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="metric">{t("properties.metric")}</SelectItem>
                     <SelectItem value="imperial">{t("properties.imperial")}</SelectItem>
                   </SelectContent>
                 </Select>
-              </div>
+              </FormField>
             </div>
             <FormField label={t("properties.timeZone")} required error={requiredError("timeZone")}>
               <Select value={form.timeZone} onValueChange={v => setForm(f => ({ ...f, timeZone: v }))}>
@@ -490,21 +484,16 @@ export default function Properties() {
               </Select>
               <p className="text-xs text-muted-foreground">{t("properties.timeZoneDesc")}</p>
             </FormField>
-            <div>
-              <Label htmlFor="desc">{t("properties.description")}</Label>
-              <Textarea id="desc" value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} />
-            </div>
-
             <div className="space-y-2 border-t pt-3">
-              <Label className="text-sm font-medium">{t("properties.millieme")}</Label>
-              <div className="grid grid-cols-2 gap-4">
+              <h3 className="font-semibold">{t("properties.millieme")}</h3>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <Label className="text-xs">{t("properties.milliemeBase")}</Label>
                   <Select
                     value={String(form.milliemeBase ?? 1000)}
                     onValueChange={v => setForm(f => ({ ...f, milliemeBase: Number(v) }))}
                   >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectTrigger aria-label={t("properties.milliemeBase")}><SelectValue /></SelectTrigger>
                     <SelectContent>
                       {getMilliemeBaseChoices(form.milliemeBase).map(base => (
                         <SelectItem key={base} value={String(base)}>
@@ -534,11 +523,11 @@ export default function Properties() {
                       {t("properties.ownedSharePreview")
                         .replace("{shares}", String(ownershipPreview.ownedShares))
                         .replace("{base}", String(ownershipPreview.base))
-                        .replace("{percent}", (ownershipPreview.ratio * 100).toFixed(2))}
+                        .replace("{percent}", formatPercent(ownershipPreview.ratio, uiLocale, 2))}
                     </p>
                   )}
                 </div>
-                <Switch
+                <Switch aria-label={t("properties.partialOwnership")}
                   checked={!!form.isPartiallyOwned}
                   onCheckedChange={v => setForm(f => ({ ...f, isPartiallyOwned: v }))}
                 />

@@ -14,6 +14,20 @@ export interface DocumentFileCleanupResult {
   remaining: number;
 }
 
+interface StorageCheckError {
+  status?: number;
+  message: string;
+  code?: string;
+  originalError?: { status?: number };
+}
+
+function isMissingStorageObject(error: StorageCheckError): boolean {
+  const status = error.status ?? error.originalError?.status;
+  // Storage's exists/HEAD endpoint also returns 400 for a missing object.
+  return status === 404 || (status === 400
+    && (error.code === "NoSuchKey" || error.message === "Object not found"));
+}
+
 export function isScopedDocumentFilePath(item: PendingDocumentFileDeletion): boolean {
   const prefix = `${item.portfolio_id}/${item.lease_id}/${item.document_id}/`;
   if (!item.storage_path.startsWith(prefix)) return false;
@@ -28,18 +42,18 @@ export function isScopedDocumentFilePath(item: PendingDocumentFileDeletion): boo
 
 export async function removeStorageFileIfPresent(
   storage: {
-    exists: (path: string) => Promise<{ data: boolean; error: { status?: number; message: string } | null }>;
+    exists: (path: string) => Promise<{ data: boolean; error: StorageCheckError | null }>;
     remove: (paths: string[]) => Promise<{ error: { message: string } | null }>;
   },
   path: string,
 ): Promise<void> {
   const { data: exists, error: existsError } = await storage.exists(path);
-  if (existsError && existsError.status !== 404) throw new Error(existsError.message);
+  if (existsError && !isMissingStorageObject(existsError)) throw new Error(existsError.message);
   if (!exists) return;
   const { error } = await storage.remove([path]);
   if (error) throw new Error(error.message);
   const { data: stillExists, error: verifyError } = await storage.exists(path);
-  if (verifyError && verifyError.status !== 404) throw new Error(verifyError.message);
+  if (verifyError && !isMissingStorageObject(verifyError)) throw new Error(verifyError.message);
   if (stillExists) throw new Error("Storage did not confirm file deletion");
 }
 

@@ -4,11 +4,14 @@ import { computeReceivableStatus } from "../types/receivables.ts";
 import { computeCycles, type LeaseCycle } from "./leaseCycles.ts";
 import { isAllInclusive } from "./leasePricing.ts";
 import { getIndexedRentTotal } from "./leaseIndexation.ts";
+import { billingEnd, incompatibleBillingRows, indexationBillingError, protectedBill, serviceStart } from "./leaseBillingCoverage.ts";
+import { resolveBillingHistory, type BillingHistory } from "./leaseBillingTerms.ts";
 import { localTodayISO } from "./calendarToday.ts";
 import { roundMoney } from "./money.ts";
 
 export interface GenerateResult {
   receivables: ReceivableItem[];
+  segmentStart?: string;
   /** Billing cycles omitted because no eligible unit assignment covers their start. */
   unassignedCycleStarts: string[];
   /** Always null — kept for backwards-compatible callers. */
@@ -39,6 +42,15 @@ export interface GenerateOptions {
   scheduleStartDate?: string;
   /** Resolve cycle terms and any indexation amendment effective by the due date. */
   leaseForCycle?: (cycle: LeaseCycle, dueDate: string) => Lease;
+  /** Reconstruct the same dated terms for edits, activation and the scheduler. */
+  history?: BillingHistory;
+  replacement?: {
+    fromDate: string;
+    existing: readonly ReceivableItem[];
+    linked: ReadonlySet<string>;
+    previousLease?: Lease;
+    conflictMessage?: string;
+  };
 }
 
 export interface HistoricalPaidReceivableOptions {
@@ -153,15 +165,14 @@ export function getLeaseClosureReceivablesToReview(
   );
   return {
     crossingCycles: scheduled.filter(item =>
-      item.dueDate <= endDate && !!item.cycleEndDate && item.cycleEndDate > endDate,
+      item.dueDate.slice(0, 7) <= endDate.slice(0, 7) && !!item.cycleEndDate && item.cycleEndDate > endDate,
     ),
     unknownCycleEnds: scheduled.filter(item =>
-      item.dueDate <= endDate && !item.cycleEndDate,
+      item.dueDate.slice(0, 7) <= endDate.slice(0, 7) && !item.cycleEndDate,
     ),
     protectedFuture: scheduled.filter(item =>
-      item.dueDate > endDate &&
-      (item.allocatedAmount > 0 || !["open", "overdue"].includes(item.status) ||
-        protectedReceivableIds.has(item.id)),
+      item.dueDate.slice(0, 7) > endDate.slice(0, 7) && (!item.cycleEndDate || item.cycleEndDate > endDate) &&
+      protectedBill(item, protectedReceivableIds),
     ),
   };
 }
@@ -178,22 +189,19 @@ export function reconcileActivatedAmendmentReceivables(
   leaseId: string,
   effectiveDate: string,
   protectedReceivableIds: ReadonlySet<string> = new Set(),
+  segmentStart?: string,
 ): ActivatedAmendmentReceivableReconciliation {
   const removedReceivables = existingReceivables.filter(ri =>
     ri.leaseId === leaseId &&
     ri.origin === "lease-schedule" &&
     ri.dueDate >= effectiveDate &&
-    (ri.status === "open" || ri.status === "overdue") &&
-    ri.allocatedAmount <= 0 &&
-    !protectedReceivableIds.has(ri.id),
+    !protectedBill(ri, protectedReceivableIds),
   );
   const keptReceivables = existingReceivables.filter(ri =>
     ri.leaseId !== leaseId ||
     ri.origin !== "lease-schedule" ||
     ri.dueDate < effectiveDate ||
-    (ri.status !== "open" && ri.status !== "overdue") ||
-    ri.allocatedAmount > 0 ||
-    protectedReceivableIds.has(ri.id),
+    protectedBill(ri, protectedReceivableIds),
   );
   const keptSlots = new Set(keptReceivables
     .filter(item => item.origin === "lease-schedule")
@@ -209,6 +217,17 @@ export function reconcileActivatedAmendmentReceivables(
   }
   const freshReceivables = regeneratedReceivables.filter(ri => {
     if (ri.leaseId !== leaseId || ri.dueDate < effectiveDate) return false;
+    if (ri.cycleEndDate && ri.periodMonth) {
+      const start = serviceStart(ri.periodMonth, segmentStart || ri.dueDate);
+      const conflict = keptReceivables.find(item =>
+        item.leaseId === leaseId && item.origin === "lease-schedule" &&
+        item.itemType === ri.itemType && item.status !== "cancelled" &&
+        item.cycleEndDate && item.cycleEndDate >= start &&
+        serviceStart(item.periodMonth ?? item.dueDate, segmentStart || item.dueDate) <= ri.cycleEndDate! &&
+        (item.periodMonth !== ri.periodMonth || item.cycleEndDate !== ri.cycleEndDate),
+      );
+      if (conflict) throw new Error(`A retained bill for ${conflict.periodMonth} overlaps the proposed billing period.`);
+    }
     const slot = getLeaseBillingSlotKey(ri);
     if (keptSlots.has(slot)) return false;
     const key = cycleKey(ri);
@@ -258,22 +277,29 @@ export function generateLeaseReceivables(lease: Lease, opts: GenerateOptions): G
   if (lease.lifecycleStage !== "signed" && lease.lifecycleStage !== "active") {
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
-  if (!lease.id || !lease.primaryTenantId || !lease.propertyId || !lease.startDate || (!lease.endDate && !opts.openEndedThroughDate)) {
+  if (!lease.id || !lease.primaryTenantId || !lease.propertyId || !lease.startDate) {
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
 
-  const effectiveEndDate = minDate(
-    lease.endDate || opts.openEndedThroughDate,
-    lease.moveOutActualDate,
-    lease.moveOutScheduledDate,
-    lease.intendedMoveOutDate,
-  ) ?? lease.endDate ?? opts.openEndedThroughDate;
+  const history = opts.history && resolveBillingHistory(lease, today, opts.history);
+  const anchor = history?.segmentStart ?? opts.scheduleStartDate;
+  const scheduleStartDate = anchor && anchor > lease.startDate ? anchor : lease.startDate;
+  const through = opts.openEndedThroughDate ?? (history && !lease.endDate
+    ? getOpenEndedReceivableThroughDate(today, lease.rentFormula, scheduleStartDate, leadDays, lease.dueDayOfMonth)
+    : undefined);
+  const effectiveEndDate = minDate(lease.endDate || through, billingEnd(lease));
+  if (opts.replacement) {
+    const { fromDate, existing, linked } = opts.replacement;
+    const cutoff = history && scheduleStartDate > lease.startDate && scheduleStartDate > fromDate ? scheduleStartDate : fromDate;
+    const conflicts = incompatibleBillingRows(lease, scheduleStartDate, cutoff, existing, linked, opts.replacement.previousLease);
+    if (conflicts.length) {
+      throw new Error(opts.replacement.conflictMessage ??
+        `A retained bill for ${conflicts[0].periodMonth} does not match the proposed billing period. Review it before changing the schedule.`);
+    }
+  }
   if (!effectiveEndDate) {
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
-  const scheduleStartDate = opts.scheduleStartDate && opts.scheduleStartDate > lease.startDate
-    ? opts.scheduleStartDate
-    : lease.startDate;
   if (effectiveEndDate < scheduleStartDate) {
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
@@ -294,13 +320,15 @@ export function generateLeaseReceivables(lease: Lease, opts: GenerateOptions): G
 
   for (const cycle of cycles) {
     const nominalDueDate = cycleDueDate(cycle.startDate, dueDay);
-    const dueDate = opts.scheduleStartDate && opts.scheduleStartDate > lease.startDate
+    const dueDate = scheduleStartDate > lease.startDate
       && cycle.index === 1 && nominalDueDate < scheduleStartDate
       ? scheduleStartDate
       : nominalDueDate;
-    if (cycle.index > 1 && dueDate > horizonDate) continue;
-    const assignment = assignmentForCycle(cycle.startDate, opts.assignments, opts.units);
-    const unitId = opts.assignments ? assignment?.unitId : lease.unitId;
+    // A final service period must exist before expiry, even when payment is due later.
+    if (cycle.index > 1 && dueDate > horizonDate && effectiveEndDate > today) continue;
+    const assignments = opts.history?.assignments ?? opts.assignments;
+    const assignment = assignmentForCycle(cycle.startDate, assignments, opts.history?.units ?? opts.units);
+    const unitId = assignments ? assignment?.unitId : lease.unitId;
     if (!unitId) {
       unassignedCycleStarts.push(cycle.startDate);
       continue;
@@ -310,7 +338,11 @@ export function generateLeaseReceivables(lease: Lease, opts: GenerateOptions): G
       ? ` (cycle ${cycle.index}, ${cycle.months} mo)`
       : "";
 
-    const cycleLease = opts.leaseForCycle?.(cycle, dueDate) ?? lease;
+    const cycleLease = history?.leaseForCycle(cycle.startDate, dueDate) ?? opts.leaseForCycle?.(cycle, dueDate) ?? lease;
+    if (!history) {
+      const error = indexationBillingError(cycleLease, cycle.startDate);
+      if (error) throw new Error(error);
+    }
     if (!cycleLease.primaryTenantId) {
       unassignedCycleStarts.push(cycle.startDate);
       continue;
@@ -366,7 +398,7 @@ export function generateLeaseReceivables(lease: Lease, opts: GenerateOptions): G
     }
   }
 
-  return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
+  return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [], segmentStart: history?.segmentStart };
 }
 
 export function generateHistoricalPaidLeaseReceivables(lease: Lease, opts: HistoricalPaidReceivableOptions): GenerateResult {
@@ -382,13 +414,8 @@ export function generateHistoricalPaidLeaseReceivables(lease: Lease, opts: Histo
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
 
-  const syntheticEnd = getOpenEndedReceivableThroughDate(today, lease.rentFormula, lease.startDate);
-  const effectiveEndDate = minDate(
-    lease.endDate || syntheticEnd,
-    lease.moveOutActualDate,
-    lease.moveOutScheduledDate,
-    lease.intendedMoveOutDate,
-  ) ?? lease.endDate ?? syntheticEnd;
+  const syntheticEnd = getOpenEndedReceivableThroughDate(today, lease.rentFormula, lease.startDate, 0, lease.dueDayOfMonth);
+  const effectiveEndDate = minDate(lease.endDate || syntheticEnd, billingEnd(lease)) ?? lease.endDate ?? syntheticEnd;
   if (!effectiveEndDate || effectiveEndDate < lease.startDate) {
     return { receivables, unassignedCycleStarts, prepaymentReceipt: null, allocations: [] };
   }
@@ -423,6 +450,8 @@ export function generateHistoricalPaidLeaseReceivables(lease: Lease, opts: Histo
       receivables.push(item);
     };
 
+    const error = indexationBillingError(lease, cycle.startDate);
+    if (error) throw new Error(error);
     const indexedRentTotal = getIndexedRentTotal(lease, cycle.startDate, cycle.months);
     if (indexedRentTotal > 0) {
       maybePush({

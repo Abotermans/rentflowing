@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { LeaseUnitFields, type UnitRow } from "./LeaseUnitFields";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { localTodayISO } from "@/lib/calendarToday";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useAppData } from "@/context/AppContext";
@@ -37,19 +38,14 @@ import { StatusBadge } from "@/components/shared/StatusBadge";
 import { parseNoticeText, serializeNotice, type NoticeUnit } from "@/lib/noticePeriod";
 import { validateDateOrder } from "@/lib/dateValidation";
 import { isValidEmail } from "@/lib/validation";
+import { leaseDepositInput, leaseTenantFields } from "@/lib/leaseInputs";
+import { errorMessage } from "@/lib/errorMessage";
 
 type LeaseFormData = Omit<Lease, "id" | "createdAt" | "updatedAt">;
 type TenantFormData = Omit<Tenant, "id" | "createdAt" | "updatedAt">;
 type LeaseErrorKey = "leaseReference" | "propertyId" | "units" | "primaryTenantId" | "dueDayOfMonth";
 type InlineTenantErrorKey = "firstName" | "lastName" | "email";
 
-type UnitRow = {
-  unitId: string;
-  rentShare: number;
-  chargesShare: number;
-  startDate: string;
-  endDate: string | null;
-};
 
 const LEASE_STAGES: { value: LifecycleStage; label: string }[] = [
   { value: "draft", label: "Draft" },
@@ -85,6 +81,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
   const { t } = useSettings();
   const integrityState = useIntegrityState();
   const [savingLease, setSavingLease] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const isMainRow = (row: Pick<UnitRow, "unitId">) => {
     const unit = units.find(u => u.id === row.unitId);
     return !!unit && !isAncillaryUnitType(unit.unitType);
@@ -105,7 +102,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
     moveInChecklist: { leaseSigned: false, firstPaymentReceived: false, guaranteeConfirmed: false, keysHandedOver: false, meterReadingCaptured: false, tenantDocumentsComplete: false },
     moveOutScheduledDate: null, moveOutActualDate: null, moveOutMeterReading: null, moveOutWaterMeterReading: null,
     moveOutChecklist: { noticeConfirmed: false, moveOutDateConfirmed: false, keysReturned: false, moveOutMeterReadingCaptured: false, balanceReviewed: false, guaranteeReviewCompleted: false },
-    moveOutNotes: "", keyHandoverCount: 0, keyReturnCount: 0, returnStatus: null, returnNotes: "",
+    moveOutNotes: "", keyHandoverCount: 0, keyReturnCount: 0, keys: [], returnStatus: null, returnNotes: "",
     hasAdvancePayment: false, advancePaymentAmount: null, advancePaymentDate: null,
     advanceAllocationMethod: null, advanceAppliedTo: null, advanceAllocationStartDate: null,
     advanceAllocationDurationMonths: null, fixedMonthlyReductionAmount: null,
@@ -132,9 +129,16 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
   };
 
   const [form, setForm] = useState<LeaseFormData>(buildEmptyForm);
+  const [depositText, setDepositText] = useState("");
+  const deposit = leaseDepositInput(depositText);
   const [unitRows, setUnitRows] = useState<UnitRow[]>([]);
   const [tenantForm, setTenantForm] = useState<TenantFormData>({ ...emptyTenantForm });
   const [step, setStep] = useState(1);
+  const stepsRef = useRef<HTMLOListElement>(null);
+  useEffect(() => {
+    const body = stepsRef.current?.closest("[data-form-body]");
+    if (body) body.scrollTop = 0;
+  }, [step]);
   const [tenantSubView, setTenantSubView] = useState<"workspace" | "search" | "create">("workspace");
   const [pendingExistingTenantId, setPendingExistingTenantId] = useState<string>("");
   const [formulaDraftOpen, setFormulaDraftOpen] = useState(false);
@@ -170,8 +174,10 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
   // Reset internal state every time the dialog opens.
   useEffect(() => {
     if (!open) return;
+    setSaveError(null);
     const initialForm = buildEmptyForm();
     setForm(initialForm);
+    setDepositText("");
     setTenantForm({ ...emptyTenantForm });
     setStep(1);
     setTenantSubView("workspace");
@@ -360,23 +366,23 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
     }));
   };
 
+  const missingUnit = unitRows.length === 0 || unitRows.some(row => !row.unitId);
+  const missingMain = !missingUnit && !unitRows.some(isMainRow);
   const validateStepOne = () => {
-    const nextErrors: Partial<Record<LeaseErrorKey, string>> = {};
-    const primaryRow = unitRows.find(isMainRow);
-    if (!form.leaseReference.trim()) nextErrors.leaseReference = t("common.mandatoryField");
-    if (!form.propertyId) nextErrors.propertyId = t("common.mandatoryField");
-    if (unitRows.length === 0 || !primaryRow?.unitId || unitRows.some(r => !r.unitId)) {
-      nextErrors.units = t("common.mandatoryField");
-    }
-    setErrors(prev => ({ ...prev, ...nextErrors }));
-    return Object.keys(nextErrors).length === 0;
+    const invalidRow = unitRows.some(row => !row.startDate || (row.endDate && row.endDate < row.startDate)
+      || row.rentShare < 0 || row.chargesShare < 0);
+    const next = {
+      leaseReference: !form.leaseReference.trim() ? t("common.mandatoryField") : undefined,
+      propertyId: !form.propertyId ? t("common.mandatoryField") : undefined,
+      units: missingMain ? t("leases.mainRequired") : missingUnit || invalidRow ? t("common.mandatoryField") : undefined,
+    };
+    setErrors(prev => ({ ...prev, ...next }));
+    return !Object.values(next).some(Boolean);
   };
 
   const validateStepTwo = () => {
-    const nextErrors: Partial<Record<LeaseErrorKey, string>> = {};
-    if (!form.primaryTenantId) nextErrors.primaryTenantId = t("common.mandatoryField");
-    setErrors(prev => ({ ...prev, ...nextErrors }));
-    return Object.keys(nextErrors).length === 0;
+    setErrors(prev => ({ ...prev, primaryTenantId: form.primaryTenantId ? undefined : t("common.mandatoryField") }));
+    return !!form.primaryTenantId;
   };
 
   const validateInlineTenant = () => {
@@ -476,44 +482,26 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
 
   const handleSave = async () => {
     if (savingLease) return;
+    setSaveError(null);
     const primaryRow = unitRows.find(isMainRow);
     const totalR = unitRows.reduce((s, r) => s + (r.rentShare ?? 0), 0);
     const totalC = unitRows.reduce((s, r) => s + (r.chargesShare ?? 0), 0);
-    if (unitRows.length === 0 || !primaryRow || !primaryRow.unitId) {
-      setErrors(prev => ({ ...prev, units: t("common.mandatoryField") }));
-      toast({ title: "Validation Error", description: "Add at least one residential or main commercial unit.", variant: "destructive" });
+    if (!validateStepOne() || !primaryRow) {
+      setStep(1);
       return;
     }
-    if (unitRows.some(r => !r.unitId)) {
-      setErrors(prev => ({ ...prev, units: t("common.mandatoryField") }));
-      toast({ title: "Validation Error", description: "Every row in Units must have a unit selected.", variant: "destructive" });
+    if (!validateStepTwo()) {
+      setStep(2);
+      setTenantSubView("workspace");
       return;
     }
-    if (unitRows.filter(isMainRow).length === 0) {
-      setErrors(prev => ({ ...prev, units: t("common.mandatoryField") }));
-      toast({ title: "Validation Error", description: "At least one selected unit must be residential or main commercial.", variant: "destructive" });
+    if (deposit.error) {
+      setStep(3);
       return;
     }
     const dupCheck = new Set(unitRows.map(r => r.unitId));
     if (dupCheck.size !== unitRows.length) {
       toast({ title: "Validation Error", description: "Duplicate units in the table.", variant: "destructive" });
-      return;
-    }
-    if (!form.leaseReference.trim() || !form.propertyId) {
-      setErrors(prev => ({
-        ...prev,
-        leaseReference: !form.leaseReference.trim() ? t("common.mandatoryField") : prev.leaseReference,
-        propertyId: !form.propertyId ? t("common.mandatoryField") : prev.propertyId,
-      }));
-      toast({ title: "Validation Error", description: "Reference and property are required.", variant: "destructive" });
-      return;
-    }
-    if (unitRows.some(r => (r.rentShare ?? 0) < 0 || (r.chargesShare ?? 0) < 0)) {
-      toast({ title: "Validation Error", description: "Rent and charges cannot be negative.", variant: "destructive" });
-      return;
-    }
-    if (unitRows.some(r => !r.startDate)) {
-      toast({ title: "Validation Error", description: "Every unit must have a start date.", variant: "destructive" });
       return;
     }
     // Derived lease-level dates from the per-unit rows.
@@ -535,19 +523,15 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
       toast({ title: t("validation.dates.title"), description: dateErrors.join(" "), variant: "destructive" });
       return;
     }
-    if (!form.primaryTenantId) {
-      setErrors(prev => ({ ...prev, primaryTenantId: t("common.mandatoryField") }));
-      toast({ title: "Validation Error", description: "Please attach at least one tenant to the lease.", variant: "destructive" });
-      return;
-    }
     if (!Number.isInteger(form.dueDayOfMonth) || form.dueDayOfMonth < 1 || form.dueDayOfMonth > 28) {
-      setErrors(prev => ({ ...prev, dueDayOfMonth: t("common.mandatoryField") }));
+      setErrors(prev => ({ ...prev, dueDayOfMonth: t("leases.dueDayRequired") }));
       toast({ title: "Validation Error", description: t("leases.dueDayRequired"), variant: "destructive" });
       return;
     }
     for (const row of unitRows) {
       const u = units.find(uu => uu.id === row.unitId);
       if (!u || getMonthlyRentForMonths(u, form.rentFormula) == null) {
+        setStep(1);
         toast({ title: "Validation Error", description: "Selected rent formula is not available for every unit. Pick a formula common to all units.", variant: "destructive" });
         return;
       }
@@ -569,6 +553,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
       { startDate: derivedStart, endDate: derivedEnd || null },
     );
     if (!unitsValidation.allowed) {
+      setStep(1);
       toast({
         title: "Unit assignments blocked",
         description: unitsValidation.blockers.map(b => b.message).join(". "),
@@ -584,6 +569,8 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
     }
     const formToPersist = {
       ...form,
+      ...leaseTenantFields(form),
+      depositOrGuaranteeAmount: deposit.amount,
       startDate: derivedStart,
       endDate: derivedEnd,
       unitId: effectiveUnitId,
@@ -612,7 +599,9 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
         },
       );
     } catch (error) {
-      toast({ title: "Lease could not be saved", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+      const message = errorMessage(error, t("leases.saveRetry"));
+      setSaveError(message);
+      toast({ title: t("leases.saveFailed"), description: message, variant: "destructive" });
       return;
     } finally {
       setSavingLease(false);
@@ -628,7 +617,13 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
         <DialogHeader>
           <DialogTitle>{t("leases.add")}</DialogTitle>
         </DialogHeader>
-          <ol className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {saveError && (
+          <div role="alert" className="break-words rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+            <p className="font-medium">{t("leases.saveFailed")}</p>
+            <p>{saveError}</p>
+          </div>
+        )}
+          <ol ref={stepsRef} className="flex items-start gap-1 sm:gap-2">
             {[
               { number: 1, label: t("leases.wizard.leaseDetails") },
               { number: 2, label: t("leases.wizard.tenantDetails") },
@@ -637,12 +632,12 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               const isCurrent = step === number;
               const isComplete = step > number;
               return (
-                <li key={number}>
+                <li key={number} className={isCurrent ? "flex-1" : "sm:flex-1"}>
                   <button
                     type="button"
                     aria-current={isCurrent ? "step" : undefined}
                     onClick={() => setStep(number)}
-                    className={`flex min-h-11 w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors hover:border-primary/40 hover:bg-primary/5 hover:text-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ${
+                    className={`flex min-h-11 w-full items-center gap-2 rounded-md border px-2 py-2 sm:px-3 text-left text-sm transition-colors hover:border-primary/40 hover:bg-primary/5 hover:text-foreground focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 ${
                       isCurrent
                         ? "border-primary/40 bg-primary/5 text-foreground"
                         : isComplete
@@ -659,7 +654,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                     >
                       {number}
                     </span>
-                    <span className="truncate">{label}</span>
+                    <span className={isCurrent ? "" : "sr-only sm:not-sr-only"}>{label}</span>
                   </button>
                 </li>
               );
@@ -667,9 +662,9 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
           </ol>
         <div className="space-y-4 mt-3">
           {step === 1 && (<>
-          <div className="grid grid-cols-2 gap-4">
-            <FormField label={t("leases.leaseReference")} required error={errors.leaseReference}>
-              <Input value={form.leaseReference} aria-invalid={!!errors.leaseReference} onChange={e => setForm(f => ({ ...f, leaseReference: e.target.value }))} placeholder="e.g. BAIL-PAR-003" />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("leases.leaseReference")} required error={!form.leaseReference.trim() && errors.leaseReference}>
+              <Input value={form.leaseReference} aria-invalid={!form.leaseReference.trim() && !!errors.leaseReference} onChange={e => setForm(f => ({ ...f, leaseReference: e.target.value }))} placeholder="e.g. BAIL-PAR-003" />
             </FormField>
             <FormField label={t("leases.property")} required error={errors.propertyId}>
               <Select
@@ -706,13 +701,12 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
             <div className="flex items-center justify-between">
               <div>
                 <Label>{t("leases.units.title")} *</Label>
-                {errors.units && <p className="mt-1 text-xs font-medium text-destructive">{errors.units}</p>}
+                {errors.units && (missingMain || !unitRows.length) && <p role="alert" className="mt-1 text-xs font-medium text-destructive">{missingMain ? t("leases.mainRequired") : t("common.mandatoryField")}</p>}
               </div>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-8"
                 disabled={!form.propertyId}
                 onClick={addUnitRow}
               >
@@ -722,121 +716,15 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
             {unitRows.length === 0 ? (
               <p className="text-xs text-muted-foreground italic px-3 py-4 text-center">{t("leases.units.empty")}</p>
             ) : (
-              <div className="overflow-x-auto">
-              <Table className="w-full min-w-[960px] [&_th]:px-2 [&_td]:px-2">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className="h-9 w-[260px]">{t("leases.col.unit")}</TableHead>
-                    <TableHead className="h-9 w-auto">{t("leases.col.start")}</TableHead>
-                    <TableHead className="h-9 w-auto">{t("leases.col.end")}</TableHead>
-                    <TableHead className="h-9 w-auto text-right">{t("leases.monthlyRent")}</TableHead>
-                    {!allInclusive && (
-                      <TableHead className="h-9 w-auto text-right">{t("leases.monthlyCharges")}</TableHead>
-                    )}
-                    <TableHead className="h-9 w-auto text-right">{t("leases.units.total")}</TableHead>
-                    <TableHead className="h-9 w-[40px]" />
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {unitRows.map((row, idx) => {
-                    const usedIds = new Set<string>(unitRows.filter((_, i) => i !== idx).map(x => x.unitId).filter(Boolean));
-                    const options = formUnits.filter(u => !usedIds.has(u.id));
-                    const selectedUnit = units.find(unit => unit.id === row.unitId);
-                    const rowTotal = (row.rentShare ?? 0) + (allInclusive ? 0 : (row.chargesShare ?? 0));
-                    return (
-                      <TableRow key={idx}>
-                        <TableCell className="py-1.5">
-                          <Select value={row.unitId} onValueChange={v => updateUnitRow(idx, { unitId: v })}>
-                            <SelectTrigger
-                              aria-invalid={!!errors.units && !row.unitId}
-                              className="h-8 w-full gap-2 [&>span]:min-w-0 [&>span]:flex-1 [&>span]:text-left [&>svg]:shrink-0"
-                              title={selectedUnit ? `${selectedUnit.unitCode} — ${selectedUnit.unitLabel}` : undefined}
-                            >
-                              <SelectValue placeholder={t("leases.selectUnit")} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {options.map(u => {
-                                return (
-                                  <SelectItem key={u.id} value={u.id}>
-                                    {u.unitCode} — {u.unitLabel}
-                                  </SelectItem>
-                                );
-                              })}
-                            </SelectContent>
-                          </Select>
-                        </TableCell>
-                        <TableCell className="py-1.5">
-                          <DateInput
-                            value={row.startDate}
-                            max={row.endDate ?? undefined}
-                            onChange={value => updateUnitRow(idx, { startDate: value })}
-                            className="h-8 w-[140px]"
-                          />
-                        </TableCell>
-                        <TableCell className="py-1.5">
-                          <DateInput
-                            value={row.endDate ?? ""}
-                            min={row.startDate || undefined}
-                            onChange={value => updateUnitRow(idx, { endDate: value || null })}
-                            className="h-8 w-[140px]"
-                          />
-                        </TableCell>
-                        <TableCell className="py-1.5">
-                          <div className="flex items-center gap-1 justify-end">
-                            <Input
-                              type="number" min={0}
-                              value={row.rentShare}
-                              onChange={ev => updateUnitRow(idx, { rentShare: Number(ev.target.value) || 0 })}
-                              className="h-8 w-[90px] text-right"
-                            />
-                            <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                          </div>
-                        </TableCell>
-                        {!allInclusive && (
-                          <TableCell className="py-1.5">
-                            <div className="flex items-center gap-1 justify-end">
-                              <Input
-                                type="number" min={0}
-                                value={row.chargesShare}
-                                onChange={ev => updateUnitRow(idx, { chargesShare: Number(ev.target.value) || 0 })}
-                                className="h-8 w-[90px] text-right"
-                              />
-                              <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                            </div>
-                          </TableCell>
-                        )}
-                        <TableCell className="py-1.5 text-right font-medium">
-                          {fmtCurrency(rowTotal, selectedProperty?.currencyCode, selectedProperty?.locale)}
-                        </TableCell>
-                        <TableCell className="py-1.5">
-                          <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeUnitRow(idx)}>
-                            <XIcon className="h-3.5 w-3.5" />
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                  <TableRow className="bg-muted/30 font-medium">
-                    <TableCell colSpan={3} className="py-2 text-xs uppercase tracking-wide text-muted-foreground">
-                      {t("leases.units.grandTotal")}
-                    </TableCell>
-                    <TableCell className="py-2 text-right">{fmtCurrency(totalRent, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                    {!allInclusive && (
-                      <TableCell className="py-2 text-right">{fmtCurrency(totalCharges, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                    )}
-                    <TableCell className="py-2 text-right">{fmtCurrency(totalRent + (allInclusive ? 0 : totalCharges), selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                    <TableCell className="py-2" />
-                  </TableRow>
-                </TableBody>
-              </Table>
-              </div>
+              <LeaseUnitFields rows={unitRows} units={formUnits} property={selectedProperty}
+                allInclusive={allInclusive} onUpdate={updateUnitRow} onRemove={removeUnitRow} showErrors={!!errors.units} />
             )}
             {unitDateConflictMessages.length > 0 && (
               <div className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2">
                 <div className="flex items-start gap-2 text-xs text-destructive">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <div>
-                    <p className="font-medium">Unit dates and pricing</p>
+                    <p className="font-medium">{t("leases.unitChecks")}</p>
                     <ul className="mt-1 list-disc space-y-0.5 pl-4">
                       {unitDateConflictMessages.map(message => (
                         <li key={message}>{message}</li>
@@ -847,23 +735,23 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               </div>
             )}
             {historicalBackfillPreview.count > 0 && (
-              <div className="mt-2 rounded-md border border-blue-200 bg-blue-50 p-3 text-sm text-blue-950">
+              <div className="mt-2 rounded-md border border-primary/20 bg-accent p-3 text-sm text-accent-foreground">
                 <div className="flex items-start gap-2">
                   <Info className="mt-0.5 h-4 w-4 shrink-0" />
                   <div>
                     <p className="font-medium">
-                      {historicalBackfillPreview.count} historical paid receivable{historicalBackfillPreview.count === 1 ? "" : "s"} will be created
+                      {t(historicalBackfillPreview.count === 1 ? "leases.historicalPaid.one" : "leases.historicalPaid.many").replace("{count}", String(historicalBackfillPreview.count))}
                     </p>
-                    <p className="mt-1 text-xs text-blue-900">
-                      This lease starts in the past. Past due rent and charge receivables up to the next scheduled receivable will be created as paid so unit and property returns include the historical lease activity.
+                    <p className="mt-1 text-xs">
+                      {t("leases.historicalPaid.description")}
                     </p>
                   </div>
                 </div>
               </div>
             )}
           </div>
-          <div className="flex items-start gap-4">
-            <div className="w-[300px]">
+          <div className="grid items-start gap-4 md:grid-cols-[minmax(0,300px)_minmax(0,1fr)]">
+            <div className="min-w-0">
               <Label className="mb-2 flex h-5 items-center">{t("leases.pricingMode")}</Label>
               <Select
                 value={form.pricingMode ?? "separated"}
@@ -880,7 +768,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                   }
                 }}
               >
-                <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                <SelectTrigger aria-label={t("leases.pricingMode")}><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="separated">{t("leases.pricingMode.separated")}</SelectItem>
                   <SelectItem value="flat-charges">{t("leases.pricingMode.flatCharges")}</SelectItem>
@@ -908,7 +796,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                   applyRentFormula(Number(raw) as RentFormula);
                 }}
               >
-                <SelectTrigger className="h-9 w-fit min-w-32 max-w-full gap-4"><SelectValue /></SelectTrigger>
+                <SelectTrigger aria-label={t("leases.formula")}><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {commonTiers.length === 0 && (
                     <SelectItem value="1" disabled>{t("leases.formula.notAvailable")}</SelectItem>
@@ -934,7 +822,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               )}
               {formulaDraftOpen && (
                 <div className="mt-3 rounded-md border bg-muted/20 p-3">
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-[140px_minmax(0,1fr)_160px_auto]">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
                       <Label className="text-xs">{t("units.advancePeriodMonths")}</Label>
                       <Input
@@ -943,7 +831,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                         step={1}
                         value={formulaDraft.durationMonths}
                         onChange={event => setFormulaDraft(draft => ({ ...draft, durationMonths: event.target.value }))}
-                        className="mt-1 h-8"
+                        className="mt-1"
                       />
                     </div>
                     <div>
@@ -953,7 +841,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                         min={0}
                         value={formulaDraft.monthlyRent}
                         onChange={event => setFormulaDraft(draft => ({ ...draft, monthlyRent: event.target.value }))}
-                        className="mt-1 h-8"
+                        className="mt-1"
                       />
                     </div>
                     <div>
@@ -965,10 +853,10 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                       </div>
                     </div>
                     <div className="flex items-end justify-end gap-2">
-                      <Button type="button" variant="ghost" size="sm" className="h-8" onClick={() => setFormulaDraftOpen(false)}>
+                      <Button type="button" variant="ghost" size="sm" onClick={() => setFormulaDraftOpen(false)}>
                         {t("action.cancel")}
                       </Button>
-                      <Button type="button" size="sm" className="h-8" onClick={saveFormulaDraft}>
+                      <Button type="button" size="sm" onClick={saveFormulaDraft}>
                         {t("action.save")}
                       </Button>
                     </div>
@@ -1005,16 +893,16 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                   <>
                     {tenantSubView === "workspace" && (
                       <>
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <Label className="text-sm">{t("leases.tenant")} *</Label>
                             {errors.primaryTenantId && <p className="mt-1 text-xs font-medium text-destructive">{errors.primaryTenantId}</p>}
                           </div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {attachedIds.length > 0 && availableExisting.length > 0 && !pendingExistingTenantId && (
                               <Button type="button" variant="outline" size="sm" onClick={() => setPendingExistingTenantId("__select__")}>
                                 <Plus className="h-4 w-4 mr-1" />
-                                Add tenant
+                                {t("tenants.add")}
                               </Button>
                             )}
                             <Button type="button" size="sm" onClick={() => setTenantSubView("create")}>
@@ -1023,75 +911,46 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                             </Button>
                           </div>
                         </div>
-                        <div className="rounded-md border">
-                          <Table className="w-full">
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead>{t("leases.tenant")}</TableHead>
-                                <TableHead>{t("tenants.email")}</TableHead>
-                                <TableHead className="w-[60px]" />
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {attachedIds.map(id => {
-                                const tt = tenants.find(x => x.id === id);
-                                return (
-                                  <TableRow key={id}>
-                                    <TableCell>
-                                      <div className="font-medium text-sm">{tt ? getTenantFullName(tt) : "—"}</div>
-                                    </TableCell>
-                                    <TableCell>
-                                      <span className="text-sm text-muted-foreground">{tt?.email ?? "—"}</span>
-                                    </TableCell>
-                                    <TableCell>
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="h-8 w-8"
-                                        onClick={() => removeAttached(id)}
-                                      >
-                                        <XIcon className="h-4 w-4" />
-                                      </Button>
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                              {(attachedIds.length === 0 || !!pendingExistingTenantId) && (
-                                <TableRow>
-                                  <TableCell>
-                                    <Select
-                                      value=""
-                                      onValueChange={(v) => { if (v) attachAsPrimary(v); }}
-                                      disabled={availableExisting.length === 0}
-                                    >
-                                      <SelectTrigger className="h-8" aria-invalid={!!errors.primaryTenantId}>
-                                        <SelectValue placeholder={t("leases.selectTenant")} />
-                                      </SelectTrigger>
-                                      <SelectContent>
-                                        {availableExisting.map(tt => (
-                                          <SelectItem key={tt.id} value={tt.id}>
-                                            {getTenantFullName(tt)}
-                                          </SelectItem>
-                                        ))}
-                                      </SelectContent>
-                                    </Select>
-                                  </TableCell>
-                                  <TableCell>
-                                    <span className="text-xs text-muted-foreground">—</span>
-                                  </TableCell>
-                                  <TableCell />
-                                </TableRow>
-                              )}
-                            </TableBody>
-                          </Table>
+                        <div className="divide-y">
+                          {attachedIds.map(id => {
+                            const tt = tenants.find(x => x.id === id);
+                            const name = tt ? getTenantFullName(tt) : "—";
+                            return (
+                              <div key={id} className="flex items-center justify-between gap-3 py-2">
+                                <div className="min-w-0 [overflow-wrap:anywhere]">
+                                  <p className="font-medium">{name}</p>
+                                  <p className="text-sm text-muted-foreground">{tt?.email}</p>
+                                </div>
+                                <Button variant="ghost" size="icon" aria-label={t("leases.removeTenant") + ": " + name}
+                                  title={t("leases.removeTenant")} onClick={() => removeAttached(id)}>
+                                  <XIcon className="h-4 w-4" />
+                                </Button>
+                              </div>
+                            );
+                          })}
                         </div>
+                        {(attachedIds.length === 0 || !!pendingExistingTenantId) && (
+                          <Select value="" onValueChange={v => {
+                            if (v) attachAsPrimary(v);
+                            setErrors(prev => ({ ...prev, primaryTenantId: undefined }));
+                          }} disabled={availableExisting.length === 0}>
+                            <SelectTrigger aria-label={t("leases.tenant")} aria-invalid={!!errors.primaryTenantId}>
+                              <SelectValue placeholder={t("leases.selectTenant")} />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {availableExisting.map(tt => (
+                                <SelectItem key={tt.id} value={tt.id}>{getTenantFullName(tt)}{tt.email ? " · " + tt.email : ""}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
                       </>
                     )}
 
                     {tenantSubView === "create" && (
                       <div className="space-y-3">
                         <Label className="text-sm">{t("leases.wizard.createNewTenant")}</Label>
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <FormField label={t("tenants.firstName")} required error={tenantErrors.firstName}>
                             <Input value={tenantForm.firstName} aria-invalid={!!tenantErrors.firstName} onChange={e => setTenantForm(f => ({ ...f, firstName: e.target.value }))} />
                           </FormField>
@@ -1099,13 +958,13 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                             <Input value={tenantForm.lastName} aria-invalid={!!tenantErrors.lastName} onChange={e => setTenantForm(f => ({ ...f, lastName: e.target.value }))} />
                           </FormField>
                         </div>
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <FormField label={t("tenants.email")} required error={tenantErrors.email}>
                             <Input type="email" value={tenantForm.email} aria-invalid={!!tenantErrors.email} onChange={e => setTenantForm(f => ({ ...f, email: e.target.value }))} />
                           </FormField>
                           <div><Label className="text-xs">{t("tenants.phone")}</Label><Input value={tenantForm.phone} onChange={e => setTenantForm(f => ({ ...f, phone: e.target.value }))} /></div>
                         </div>
-                        <div className="grid grid-cols-2 gap-3">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                           <div><Label className="text-xs">{t("tenants.dateOfBirth")}</Label><DateInput value={tenantForm.dateOfBirth ?? ""} onChange={value => setTenantForm(f => ({ ...f, dateOfBirth: value || null }))} /></div>
                           <div><Label className="text-xs">{t("filter.status")} *</Label>
                             <Select value={tenantForm.status} onValueChange={v => setTenantForm(f => ({ ...f, status: v as TenantStatus }))}>
@@ -1126,23 +985,20 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
           )}
 
           {step === 3 && (<>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("leases.primaryTenant")} *</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("leases.primaryTenant")} required>
               <Select value={form.primaryTenantId} onValueChange={v => setForm(f => ({ ...f, primaryTenantId: v }))} disabled={true}>
                 <SelectTrigger><SelectValue placeholder={t("leases.selectTenant")} /></SelectTrigger>
                 <SelectContent>{tenants.map(tt => <SelectItem key={tt.id} value={tt.id}>{getTenantFullName(tt)}</SelectItem>)}</SelectContent>
               </Select>
-              <p className="text-xs text-muted-foreground mt-1">
-                {getTenantFullName({ ...tenantForm, id: "", createdAt: "", updatedAt: "" } as Tenant).trim() || "—"}
-              </p>
-            </div>
-            <div><Label>{t("leases.status")} *</Label>
+            </FormField>
+            <FormField label={t("leases.status")} required>
               <Select value={form.lifecycleStage} onValueChange={v => setForm(f => ({ ...f, lifecycleStage: v as LifecycleStage }))}>
                 <SelectTrigger><StatusBadge status={form.lifecycleStage} /></SelectTrigger>
                 <SelectContent>{LEASE_STAGES.map(s => <SelectItem key={s.value} value={s.value} textValue={s.label}><StatusBadge status={s.value} /></SelectItem>)}</SelectContent>
               </Select>
               <StatusTransitionAlert validation={null} />
-            </div>
+            </FormField>
           </div>
           <FormField label={t("leases.dueDay")} required error={errors.dueDayOfMonth}>
             <Input
@@ -1152,27 +1008,28 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               placeholder="1–28"
               aria-invalid={!!errors.dueDayOfMonth}
               value={form.dueDayOfMonth > 0 ? form.dueDayOfMonth : ""}
-              onChange={e => setForm(f => ({
-                ...f,
-                dueDayOfMonth: e.target.value === "" ? 0 : Number(e.target.value),
-              }))}
+              onChange={e => {
+                const dueDayOfMonth = Number(e.target.value);
+                setForm(f => ({ ...f, dueDayOfMonth }));
+                if (Number.isInteger(dueDayOfMonth) && dueDayOfMonth >= 1 && dueDayOfMonth <= 28) {
+                  setErrors(prev => ({ ...prev, dueDayOfMonth: undefined }));
+                }
+              }}
             />
           </FormField>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <Label>{t("leases.deposit")}</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("leases.deposit")} error={deposit.error && t(deposit.error)}>
               <div className="flex items-center gap-1">
                 <Input
-                  type="number"
-                  min={0}
-                  value={form.depositOrGuaranteeAmount ?? ""}
-                  onChange={e => setForm(f => ({ ...f, depositOrGuaranteeAmount: e.target.value ? Number(e.target.value) : null }))}
+                  inputMode="decimal"
+                  value={depositText}
+                  onChange={e => setDepositText(e.target.value)}
                 />
                 <span className="text-xs text-muted-foreground">
                   {selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}
                 </span>
               </div>
-            </div>
+            </FormField>
             <div>
               <Label>{t("leases.noticePeriod")}</Label>
               {(() => {
@@ -1190,7 +1047,7 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
                       onChange={e => setNotice(e.target.value, parsed.unit)}
                     />
                     <Select value={parsed.unit} onValueChange={v => setNotice(parsed.value, v as NoticeUnit)}>
-                      <SelectTrigger className="flex-1"><SelectValue /></SelectTrigger>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="days">{t("amendments.noticeUnit.days")}</SelectItem>
                         <SelectItem value="weeks">{t("amendments.noticeUnit.weeks")}</SelectItem>
@@ -1203,8 +1060,8 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               })()}
             </div>
           </div>
-          <div><Label>{t("leases.signedDate")}</Label><DateInput value={form.signedDate ?? ""} onChange={value => setForm(f => ({ ...f, signedDate: value || null }))} /></div>
-          <div><Label>{t("common.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+          <FormField label={t("leases.signedDate")}><DateInput value={form.signedDate ?? ""} onChange={value => setForm(f => ({ ...f, signedDate: value || null }))} /></FormField>
+          <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </>)}
         </div>
         <DialogFooter>
@@ -1257,20 +1114,8 @@ export function LeaseAddDialog({ open, onOpenChange, onCreated, prefillPropertyI
               {step < 3 ? (
                 <Button
                   onClick={() => {
-                    if (step === 1) {
-                      if (!validateStepOne()) {
-                        toast({ title: "Validation Error", description: t("common.fixHighlightedFields"), variant: "destructive" });
-                        return;
-                      }
-                      if (unitRows.some(r => (r.rentShare ?? 0) < 0 || (r.chargesShare ?? 0) < 0)) {
-                        toast({ title: "Validation Error", description: "Rent and charges cannot be negative.", variant: "destructive" });
-                        return;
-                      }
-                    }
-                    if (step === 2 && !validateStepTwo()) {
-                      toast({ title: "Validation Error", description: t("common.fixHighlightedFields"), variant: "destructive" });
-                      return;
-                    }
+                    if (step === 1 && !validateStepOne()) return;
+                    if (step === 2 && !validateStepTwo()) return;
                     setStep(s => s + 1);
                   }}
                 >

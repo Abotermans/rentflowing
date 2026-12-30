@@ -1,10 +1,14 @@
+import { formatPercent } from "@/lib/formatters";
+import { SectionHeader } from "@/components/shared/SectionHeader";
+import { FormField } from "@/components/shared/FormField";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useBusinessNow } from "@/hooks/use-business-now";
 import { useState } from "react";
 import { useAppData } from "@/context/AppContext";
+import { LeaseClosureWarnings } from "@/components/leases/LeaseClosureWarnings";
 import { useSettings } from "@/context/SettingsContext";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
@@ -13,14 +17,14 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { DateInput } from "@/components/shared/DateInput";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ArrowLeft, Home, Ruler, BedDouble, Bath, Sofa, CalendarClock, Clock, Building2, Globe, Pencil, AlertTriangle, Bell, Truck, Banknote, Plus, Trash2, DoorOpen, MoreVertical, Archive, ArchiveRestore, ArrowUpRight, Tag, ChevronDown, FileText } from "lucide-react";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
-import { formatCurrency, formatArea, formatDate, UNIT_TYPE_KEYS, getCountryName } from "@/lib/formatters";
+import { formatCurrency, formatArea, formatDate, formatTimestampDate, UNIT_TYPE_KEYS, getCountryName } from "@/lib/formatters";
 import { getTenantFullName, getLeaseStatus, getMoveInStatus, getMoveOutStatus, getUnitMillieme, DEFAULT_MILLIEME_KEY } from "@/types";
 import { MAINTENANCE_CATEGORY_LABELS } from "@/types/maintenance";
-import { getDerivedOccupancy, isUnitOccupiedOn } from "@/lib/occupancy";
+import { getDerivedOccupancy } from "@/lib/occupancy";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
-import { canChangeUnitStatus } from "@/lib/integrity/unitIntegrity";
+import { canChangeUnitStatus, leaseLosingMainUnit } from "@/lib/integrity/unitIntegrity";
 import { DeleteDialog } from "@/components/shared/DeleteDialog";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
@@ -32,7 +36,7 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import type { Unit, UnitType, UnitStatus } from "@/types";
+import type { Lease, Unit, UnitType, UnitStatus } from "@/types";
 import { StatusTransitionAlert } from "@/components/shared/StatusTransitionAlert";
 import { OverrideConfirmDialog } from "@/components/shared/OverrideConfirmDialog";
 import { useOverrideHistory } from "@/context/OverrideContext";
@@ -44,7 +48,7 @@ import { MaintenanceTicketDialog } from "@/components/maintenance/MaintenanceTic
 import { CostEntryDialog } from "@/components/costs/CostEntryDialog";
 import { UnitProfitabilitySection } from "@/components/profitability/UnitProfitabilitySection";
 import { detailLinkClass } from "@/lib/detailLinks";
-import { formatMilliemeBase, getAllocationBaseAmount, getManagedOwnershipShare, getMilliemeCapacityForUnit, getUnitMilliemeCapacityViolations, parseMilliemeShareInput } from "@/lib/propertyOwnership";
+import { formatMilliemeBase, getMilliemeCapacityForUnit, getUnitMilliemeCapacityViolations, parseMilliemeShareInput, savedCostBasis } from "@/lib/propertyOwnership";
 import { nonNegativeNumber, normalizedCode, positiveNumber } from "@/lib/validation";
 import { splitCostRecovery } from "@/lib/costRecovery";
 import { buildCostOverview } from "@/lib/costOverview";
@@ -97,7 +101,7 @@ export default function UnitDetail() {
   const businessNow = useBusinessNow();
   const { id } = useParams<{ id: string }>();
   const { units, properties, leases, leaseUnitAssignments, updateUnitPersisted, deleteUnitPersisted, getActiveLease, tenants, getReceivableItemsByLease, getTenantUnappliedCredit, getTicketsByUnit, getCostEntriesByUnit, getAllocationResultsByUnit, getCostCategoryById, getAllocationRuleById, costEntries, costAllocationResults, confirmMoveOut } = useAppData();
-  const { t } = useSettings();
+  const { t, locale: uiLocale } = useSettings();
   const canWrite = usePortfolioWriteAccess();
   const { toast } = useToast();
   const integrityState = useIntegrityState();
@@ -125,7 +129,8 @@ export default function UnitDetail() {
   const [vacateOverrideOpen, setVacateOverrideOpen] = useState(false);
   const [archiveValidation, setArchiveValidation] = useState<ValidationResult | null>(null);
   const [archiveOverrideOpen, setArchiveOverrideOpen] = useState(false);
-  const [vacateEndDialogOpen, setVacateEndDialogOpen] = useState(false);
+  const [vacateLease, setVacateLease] = useState<Lease | null>(null);
+  const [vacating, setVacating] = useState(false);
   const [infoOpen, setInfoOpen] = useState(true);
   const [financialsOpen, setFinancialsOpen] = useState(true);
   const [addLeaseOpen, setAddLeaseOpen] = useState(false);
@@ -154,8 +159,10 @@ export default function UnitDetail() {
   const milliemeViolations = unit && form && editSection === "info"
     ? getUnitMilliemeCapacityViolations(form, property, units, unit.id)
     : [];
-  const infoErrors: Partial<Record<"unitCode" | "unitLabel" | "surfaceArea" | "bedrooms" | "bathrooms", string>> = {};
+  const infoErrors: Partial<Record<"unitCode" | "unitLabel" | "unitType" | "surfaceArea" | "bedrooms" | "bathrooms", string>> = {};
   if (form && unit && editSection === "info") {
+    const uncoveredLease = leaseLosingMainUnit(unit, form.unitType, integrityState);
+    if (uncoveredLease) infoErrors.unitType = `${uncoveredLease.leaseReference}: ${t("leases.mainRequired")}`;
     if (!form.unitCode.trim()) infoErrors.unitCode = t("common.mandatoryField");
     else if (units.some(other => other.id !== unit.id && other.propertyId === form.propertyId && normalizedCode(other.unitCode) === normalizedCode(form.unitCode))) {
       infoErrors.unitCode = t("units.codesUniqueWithinProperty");
@@ -217,7 +224,7 @@ export default function UnitDetail() {
   };
 
   const handleOverrideConfirm = async (reason: string) => {
-    if (!unit || !form || !pendingOverride) return;
+    if (!unit || !form || !pendingOverride || infoErrors.unitType) return;
     if (!await saveUnit({
       ...unit,
       unitCode: form.unitCode, unitLabel: form.unitLabel, unitType: form.unitType,
@@ -310,38 +317,32 @@ export default function UnitDetail() {
   };
 
   const openVacateWithLeaseEnd = () => {
-    if (!canWrite) return;
+    if (!canWrite || !unit) return;
     setVacateEndDate(propertyBusinessDateISO(property));
-    setVacateEndDialogOpen(true);
+    setVacateLease(getActiveLease(unit.id) ?? null);
   };
 
+  const vacateDateError = !vacateLease || !vacateEndDate ? null
+    : vacateLease.moveInActualDate && vacateEndDate < vacateLease.moveInActualDate ? t("validation.dates.moveOutBeforeMoveIn")
+    : vacateEndDate < vacateLease.startDate ? t("lease.endDateBeforeStart")
+    : vacateLease.moveOutScheduledDate && vacateEndDate < vacateLease.moveOutScheduledDate ? t("validation.dates.moveOutActualBeforeScheduled")
+    : null;
   const confirmVacateWithLeaseEnd = async () => {
-    if (!canWrite || !unit) return;
-    const lease = getActiveLease(unit.id);
-    if (!lease) {
-      setVacateEndDialogOpen(false);
+    if (!canWrite || !unit || !vacateLease || !vacateEndDate || vacateDateError || vacating) return;
+    if (getActiveLease(unit.id)?.id !== vacateLease.id) {
+      toast({ title: t("settings.saveFailed"), variant: "destructive" });
+      setVacateLease(null);
       return;
     }
-    const ed = vacateEndDate || propertyBusinessDateISO(property);
+    setVacating(true);
     try {
-      await confirmMoveOut({
-        ...lease,
-        moveOutActualDate: ed,
-        moveOutScheduledDate: lease.moveOutScheduledDate || ed,
-        moveOutChecklist: {
-          noticeConfirmed: true,
-          moveOutDateConfirmed: true,
-          keysReturned: lease.moveOutChecklist.keysReturned,
-          moveOutMeterReadingCaptured: lease.moveOutChecklist.moveOutMeterReadingCaptured,
-          balanceReviewed: lease.moveOutChecklist.balanceReviewed,
-          guaranteeReviewCompleted: lease.moveOutChecklist.guaranteeReviewCompleted,
-        },
-        returnStatus: lease.returnStatus || "pending",
-      });
+      await confirmMoveOut({ ...vacateLease, moveOutActualDate: vacateEndDate });
       toast({ title: t("units.toastUpdated") });
-      setVacateEndDialogOpen(false);
+      setVacateLease(null);
     } catch (error) {
       toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+    } finally {
+      setVacating(false);
     }
   };
 
@@ -420,19 +421,16 @@ export default function UnitDetail() {
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/units"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.units")}</Link>
-        </Button>
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold text-foreground">{unit.unitCode}</h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <h1 className="page-title [overflow-wrap:anywhere]">{unit.unitCode}</h1>
               <StatusBadge status={occupancy.derived} />
             </div>
           </div>
-          {canWrite && <div className="flex items-center gap-2 shrink-0">
+          {canWrite && <div className="flex max-w-full flex-wrap items-center gap-2">
             {unit.currentStatus !== "archived" && !getActiveLease(unit.id) && (unit.currentStatus === "vacant" || unit.currentStatus === "reserved") && (
               <Button size="sm" onClick={() => setAddLeaseOpen(true)}>
                 <Plus className="h-4 w-4" />{t("occupancy.createLeaseAction")}
@@ -450,7 +448,7 @@ export default function UnitDetail() {
             )}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={t("units.moreActions")}>
+                <Button size="icon" variant="ghost" aria-label={t("units.moreActions")}>
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -527,17 +525,14 @@ export default function UnitDetail() {
       {/* Main Info */}
       <Collapsible open={infoOpen} onOpenChange={setInfoOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.unitInformation")}</CardTitle>
+        <SectionHeader title={<>{t("detail.unitInformation")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); openEdit("info"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
+              {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); openEdit("info"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", infoOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent className="space-y-4">
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
@@ -569,17 +564,14 @@ export default function UnitDetail() {
       {/* Financial Defaults */}
       <Collapsible open={financialsOpen} onOpenChange={setFinancialsOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.financialDefaults")}</CardTitle>
+        <SectionHeader title={<>{t("detail.financialDefaults")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); openEdit("financials"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
+              {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); openEdit("financials"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", financialsOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent className="space-y-4">
           {(() => {
@@ -619,9 +611,7 @@ export default function UnitDetail() {
       {/* Occupancy */}
       <Collapsible open={occupancyOpen} onOpenChange={setOccupancyOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.occupancySection")}</CardTitle>
+        <SectionHeader title={<>{t("detail.occupancySection")}</>}>
             {canWrite && unit.currentStatus !== "archived" && (
               <Button
                 size="sm"
@@ -634,8 +624,7 @@ export default function UnitDetail() {
             <span className="inline-flex items-center justify-center h-7 w-7">
               <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", occupancyOpen && "rotate-180")} />
             </span>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent>
           {sortedUnitLeaseRows.length === 0 ? (
@@ -694,10 +683,7 @@ export default function UnitDetail() {
         return (
           <Collapsible open={maintenanceOpen} onOpenChange={setMaintenanceOpen}>
           <Card>
-            <CollapsibleTrigger asChild>
-              <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-                <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.maintenanceCount").replace("{count}", String(unitTickets.length))}
-                </CardTitle>
+            <SectionHeader title={<>{t("detail.maintenanceCount").replace("{count}", String(unitTickets.length))}</>}>
                 {canWrite && <Button
                   size="sm"
                   variant="outline"
@@ -712,8 +698,7 @@ export default function UnitDetail() {
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", maintenanceOpen && "rotate-180")} />
                 </span>
-              </CardHeader>
-            </CollapsibleTrigger>
+              </SectionHeader>
             <CollapsibleContent>
             <CardContent>
               {unitTickets.length === 0 ? (
@@ -768,10 +753,7 @@ export default function UnitDetail() {
         return (
           <Collapsible open={costsOpen} onOpenChange={setCostsOpen}>
           <Card>
-            <CollapsibleTrigger asChild>
-              <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-                <CardTitle className="text-base font-medium flex-1 justify-start">{t("units.costsTaxesBurden")}
-                </CardTitle>
+            <SectionHeader title={<>{t("units.costsTaxesBurden")}</>}>
                 {canWrite && <Button
                   size="sm"
                   variant="outline"
@@ -786,8 +768,7 @@ export default function UnitDetail() {
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", costsOpen && "rotate-180")} />
                 </span>
-              </CardHeader>
-            </CollapsibleTrigger>
+              </SectionHeader>
             <CollapsibleContent>
             <CardContent className="space-y-4">
               {hasAllocationExcess && (
@@ -824,12 +805,10 @@ export default function UnitDetail() {
                   ownerBorne: number;
                   recoverable: number;
                   currencyCode: string;
-                  milliemeShare?: number;
-                  milliemeTotalShares?: number;
                   milliemeBase?: number;
-                  milliemeAllocationMode?: "normalized" | "absolute";
                   allocationBaseAmount?: number;
                   ownedShares?: number;
+                  propertyOnly?: number;
                 };
                 const rows: Row[] = [];
                 for (const e of directEntries) {
@@ -854,60 +833,33 @@ export default function UnitDetail() {
                   });
                 }
                 for (const r of allocResults) {
-                  const parent = costEntries.find(e => e.id === r.costEntryId);
-                  const rule = getAllocationRuleById(parent?.allocationRuleId ?? "");
-                  const parentProperty = parent ? properties.find(p => p.id === parent.propertyId) : undefined;
-                  const allocationBaseAmount = parent && rule
-                    ? getAllocationBaseAmount(parent, rule, parentProperty, units)
-                    : parent?.amount ?? r.allocatedAmount;
-                  const ownershipKey = rule?.method === "millieme" && rule.milliemeAllocationMode === "absolute"
-                    ? rule.shareKey || DEFAULT_MILLIEME_KEY
-                    : DEFAULT_MILLIEME_KEY;
-                  const ownership = parent && parentProperty?.isPartiallyOwned
-                    ? getManagedOwnershipShare(parentProperty, units, parent.propertyId, ownershipKey)
-                    : null;
-                  let milliemeShare: number | undefined;
-                  let milliemeTotalShares: number | undefined;
-                  let milliemeBase: number | undefined = ownership?.base;
-                  if (rule?.method === "millieme" && parent) {
-                    const key = (rule.shareKey ?? DEFAULT_MILLIEME_KEY) || DEFAULT_MILLIEME_KEY;
-                    let propUnits = units.filter(u => u.propertyId === parent.propertyId);
-                    if (rule.applyOnlyToOccupiedUnits) {
-                      propUnits = propUnits.filter(u => isUnitOccupiedOn(u.id, parent.startDate, leases, leaseUnitAssignments));
-                    }
-                    if (!rule.includeUnavailableUnits) {
-                      propUnits = propUnits.filter(u => u.currentStatus !== "unavailable");
-                    }
-                    const shares = propUnits
-                      .map(u => getUnitMillieme(u, key))
-                      .filter(s => s > 0);
-                    milliemeTotalShares = shares.reduce((sum, s) => sum + s, 0);
-                    milliemeShare = getUnitMillieme(unit, key);
-                    milliemeBase = parentProperty?.milliemeBase ?? unit.milliemeBase ?? 1000;
-                  }
+                  const parent = activeCostById.get(r.costEntryId);
+                  if (!parent) continue;
+                  // Only the effective monetary shares were recorded. Today's
+                  // occupancy and millièmes cannot explain an older allocation.
+                  const basis = savedCostBasis(parent);
+                  const unitCents = basis ? Object.values(basis.unitCents).reduce((sum, cents) => sum + cents, 0) : 0;
                   rows.push({
                     id: `a-${r.id}`,
                     sourceEntryId: r.costEntryId,
                     source: "allocated",
-                    label: parent?.label ?? "—",
-                    category: parent ? (getCostCategoryById(parent.categoryId)?.name ?? "—") : "—",
-                    nature: parent ? (parent.isTax ? "tax" : "charge") : "charge",
+                    label: parent.label,
+                    category: getCostCategoryById(parent.categoryId)?.name ?? "—",
+                    nature: parent.isTax ? "tax" : "charge",
                     recovery: r.recoveryType,
                     periodStart: r.periodStart,
                     periodEnd: r.periodEnd,
-                    frequency: parent?.frequency ?? null,
-                    method: rule?.method ?? null,
+                    frequency: parent.frequency,
+                    method: basis?.method ?? getAllocationRuleById(parent.allocationRuleId ?? "")?.method ?? null,
                     amount: r.allocatedAmount,
-                    totalCost: parent?.amount ?? r.allocatedAmount,
+                    totalCost: parent.amount,
                     ownerBorne: r.ownerBurdenAmount,
                     recoverable: r.recoverableAmount,
-                    currencyCode: parent?.currencyCode || property.currencyCode,
-                    milliemeShare,
-                    milliemeTotalShares,
-                    milliemeBase,
-                    milliemeAllocationMode: rule?.milliemeAllocationMode ?? "normalized",
-                    allocationBaseAmount,
-                    ownedShares: ownership?.ownedShares,
+                    currencyCode: parent.currencyCode || property.currencyCode,
+                    milliemeBase: basis?.base,
+                    allocationBaseAmount: basis && !basis.absolute ? basis.ownerCents / 100 : undefined,
+                    ownedShares: basis?.partial ? basis.ownedShares : undefined,
+                    propertyOnly: basis ? (basis.ownerCents - unitCents) / 100 : undefined,
                   });
                 }
                 if (rows.length === 0) return null;
@@ -929,10 +881,11 @@ export default function UnitDetail() {
                   if (row.periodStart) return formatDate(row.periodStart, property.locale);
                   return row.frequency ? t(`costs.frequency.${row.frequency}` as TranslationKey) : "—";
                 };
+                const occurrences = (row: Row) => overview.occurrenceCounts.get(row.sourceEntryId) ?? 1;
                 const formatRowAmount = (row: Row, amount: number) =>
-                  formatCurrency(amount, row.currencyCode, property.locale);
+                  formatCurrency(amount * occurrences(row), row.currencyCode, property.locale);
                 const totalInvoices = sumMoneyByCurrency(sorted.map(row => ({
-                  amount: row.totalCost, currencyCode: row.currencyCode, locale: property.locale,
+                  amount: row.totalCost * occurrences(row), currencyCode: row.currencyCode, locale: property.locale,
                 })));
                 return (
                   <div className="rounded border overflow-hidden">
@@ -974,13 +927,18 @@ export default function UnitDetail() {
                           <TableCell className="text-sm text-muted-foreground">{row.category}</TableCell>
                           <TableCell className="text-sm text-muted-foreground">{t(`costs.nature.${row.nature}` as TranslationKey)}</TableCell>
                           <TableCell><StatusBadge status={row.recovery} /></TableCell>
-                          <TableCell className="text-sm text-muted-foreground">{periodCell(row)}</TableCell>
+                          <TableCell className="text-sm text-muted-foreground">
+                            {periodCell(row)}
+                            {row.frequency && occurrences(row) !== 1 && (
+                              <div>{t(`costs.frequency.${row.frequency}` as TranslationKey)} × {occurrences(row)}</div>
+                            )}
+                          </TableCell>
                           <TableCell className="text-sm text-muted-foreground">{row.method ? t(`costs.methodOpt.${row.method}` as TranslationKey) : "—"}</TableCell>
                           <TableCell className="text-right font-mono text-sm text-muted-foreground">{formatRowAmount(row, row.totalCost)}</TableCell>
                           <TableCell className="text-right font-mono text-sm text-muted-foreground" onClick={(e) => e.stopPropagation()}>
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <span className="cursor-help underline decoration-dotted decoration-muted-foreground/50 underline-offset-2">
+                                <span tabIndex={0} className="cursor-help underline decoration-dotted decoration-muted-foreground/50 underline-offset-2">
                                   {formatRowAmount(row, row.amount)}
                                 </span>
                               </TooltipTrigger>
@@ -1001,23 +959,17 @@ export default function UnitDetail() {
                                       <span className="text-right tabular-nums">{row.ownedShares} / {row.milliemeBase}</span>
                                     </>
                                   )}
-                                  <span className="text-muted-foreground">{t("costs.unitShare")} ({unit.unitCode})</span>
+                                  {row.propertyOnly !== undefined && row.propertyOnly > 0 && (
+                                    <>
+                                      <span className="text-muted-foreground">{t("costs.propertyLevel")}</span>
+                                      <span className="text-right tabular-nums">{formatRowAmount(row, row.propertyOnly)}</span>
+                                    </>
+                                  )}
+                                  <span className="text-muted-foreground">{t(row.source === "allocated" && row.allocationBaseAmount === undefined ? "costs.invoiceShare" : "costs.unitShare")} ({unit.unitCode})</span>
                                   <span className="text-right tabular-nums">
-                                    {(row.allocationBaseAmount ?? row.totalCost) > 0 ? `${((row.amount / (row.allocationBaseAmount ?? row.totalCost)) * 100).toFixed(1)}%` : "—"}
+                                    {(row.allocationBaseAmount ?? row.totalCost) > 0 ? formatPercent(row.amount / (row.allocationBaseAmount ?? row.totalCost), uiLocale) : "—"}
                                   </span>
                                 </div>
-                                {typeof row.milliemeShare === "number" && typeof row.milliemeTotalShares === "number" && (
-                                  <div className="grid grid-cols-[1fr_auto] gap-x-3">
-                                    <span className="text-muted-foreground">{t("costs.methodOpt.millieme")}</span>
-                                    <span className="text-right tabular-nums">
-                                      {t("costs.milliemeFormula")
-                                        .replace("{share}", String(row.milliemeShare))
-                                        .replace("{totalShares}", String(row.milliemeAllocationMode === "absolute" ? row.milliemeBase ?? row.milliemeTotalShares : row.milliemeTotalShares))
-                                        .replace("{amount}", formatRowAmount(row, row.milliemeAllocationMode === "absolute" ? row.totalCost : row.allocationBaseAmount ?? row.totalCost))
-                                        .replace("{allocated}", formatRowAmount(row, row.amount))}
-                                    </span>
-                                  </div>
-                                )}
                                 <div className="grid grid-cols-[1fr_auto] gap-x-3 border-t pt-1.5">
                                   <span className="font-medium">{t("costs.allocatedAmount")}</span>
                                   <span className="text-right font-semibold tabular-nums">{formatRowAmount(row, row.amount)}</span>
@@ -1052,17 +1004,14 @@ export default function UnitDetail() {
       {/* Notes */}
       <Collapsible open={notesOpen} onOpenChange={setNotesOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("common.notes")}</CardTitle>
+        <SectionHeader title={<>{t("common.notes")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); openEdit("notes"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
+              {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); openEdit("notes"); }}><Pencil className="h-3.5 w-3.5" />{t("action.edit")}</Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", notesOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
           <CardContent><p className="text-sm text-muted-foreground whitespace-pre-wrap">{unit.notes || "—"}</p></CardContent>
         </CollapsibleContent>
@@ -1073,8 +1022,8 @@ export default function UnitDetail() {
       <UnitProfitabilitySection unitId={unit.id} />
 
       <div className="flex gap-4 text-xs text-muted-foreground">
-        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.created")}: {formatDate(unit.createdAt, property.locale)}</span>
-        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.updated")}: {formatDate(unit.updatedAt, property.locale)}</span>
+        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.created")}: {formatTimestampDate(unit.createdAt, property)}</span>
+        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.updated")}: {formatTimestampDate(unit.updatedAt, property)}</span>
       </div>
 
       {/* Edit Dialog */}
@@ -1089,17 +1038,17 @@ export default function UnitDetail() {
           </DialogHeader>
           {form && editSection === "info" && (
             <div className="space-y-4 mt-4">
-              <div className="grid grid-cols-2 gap-4">
-                <div><Label>{t("units.unitCode")} *</Label><Input value={form.unitCode} aria-invalid={infoSaveAttempted && !!infoErrors.unitCode} onChange={e => setForm(f => f && ({ ...f, unitCode: e.target.value }))} />{infoSaveAttempted && infoErrors.unitCode && <p className="text-xs text-destructive">{infoErrors.unitCode}</p>}</div>
-                <div><Label>{t("units.label")} *</Label><Input value={form.unitLabel} aria-invalid={infoSaveAttempted && !!infoErrors.unitLabel} onChange={e => setForm(f => f && ({ ...f, unitLabel: e.target.value }))} />{infoSaveAttempted && infoErrors.unitLabel && <p className="text-xs text-destructive">{infoErrors.unitLabel}</p>}</div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("units.unitCode")} required error={infoSaveAttempted && infoErrors.unitCode}><Input value={form.unitCode} onChange={e => setForm(f => f && ({ ...f, unitCode: e.target.value }))} /></FormField>
+                <FormField label={t("units.label")} required error={infoSaveAttempted && infoErrors.unitLabel}><Input value={form.unitLabel} onChange={e => setForm(f => f && ({ ...f, unitLabel: e.target.value }))} /></FormField>
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div><Label>{t("units.type")} *</Label>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("units.type")} required error={infoErrors.unitType}>
                   <Select value={form.unitType} onValueChange={v => setForm(f => f && ({ ...f, unitType: v as UnitType }))}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>{UNIT_TYPES.map(ut => <SelectItem key={ut.value} value={ut.value}>{t(ut.labelKey)}</SelectItem>)}</SelectContent>
                   </Select>
-                </div>
+                </FormField>
                 <div><Label>{t("units.status")} *</Label>
                   <Select
                     value={form.currentStatus}
@@ -1119,14 +1068,14 @@ export default function UnitDetail() {
                   <StatusTransitionAlert validation={statusValidation} />
                 </div>
               </div>
-              <div className="grid grid-cols-3 gap-4">
-                <div><Label>{t("units.floor")}</Label><Input type="number" value={form.floor ?? ""} onChange={e => setForm(f => f && ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></div>
-                <div><Label>{t("units.surface")} ({property.measurementSystem === "imperial" ? "sq ft" : "m²"})</Label><Input type="number" value={form.surfaceArea ?? ""} aria-invalid={infoSaveAttempted && !!infoErrors.surfaceArea} onChange={e => setForm(f => f && ({ ...f, surfaceArea: e.target.value ? Number(e.target.value) : null }))} />{infoSaveAttempted && infoErrors.surfaceArea && <p className="text-xs text-destructive">{infoErrors.surfaceArea}</p>}</div>
-                <div><Label>{t("units.bedrooms")}</Label><Input type="number" min={0} value={form.bedrooms} aria-invalid={infoSaveAttempted && !!infoErrors.bedrooms} onChange={e => setForm(f => f && ({ ...f, bedrooms: Number(e.target.value) }))} />{infoSaveAttempted && infoErrors.bedrooms && <p className="text-xs text-destructive">{infoErrors.bedrooms}</p>}</div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <FormField label={t("units.floor")}><Input type="number" value={form.floor ?? ""} onChange={e => setForm(f => f && ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></FormField>
+                <FormField label={<>{t("units.surface")} ({property.measurementSystem === "imperial" ? "sq ft" : "m²"})</>} error={infoSaveAttempted && infoErrors.surfaceArea}><Input type="number" value={form.surfaceArea ?? ""} onChange={e => setForm(f => f && ({ ...f, surfaceArea: e.target.value ? Number(e.target.value) : null }))} /></FormField>
+                <FormField label={t("units.bedrooms")} error={infoSaveAttempted && infoErrors.bedrooms}><Input type="number" min={0} value={form.bedrooms} onChange={e => setForm(f => f && ({ ...f, bedrooms: Number(e.target.value) }))} /></FormField>
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div><Label>{t("units.bathrooms")}</Label><Input type="number" min={0} value={form.bathrooms} aria-invalid={infoSaveAttempted && !!infoErrors.bathrooms} onChange={e => setForm(f => f && ({ ...f, bathrooms: Number(e.target.value) }))} />{infoSaveAttempted && infoErrors.bathrooms && <p className="text-xs text-destructive">{infoErrors.bathrooms}</p>}</div>
-                <div><Label>{t("units.availableFrom")}</Label><DateInput value={form.availableFrom ?? ""} onChange={value => setForm(f => f && ({ ...f, availableFrom: value || null }))} /></div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("units.bathrooms")} error={infoSaveAttempted && infoErrors.bathrooms}><Input type="number" min={0} value={form.bathrooms} onChange={e => setForm(f => f && ({ ...f, bathrooms: Number(e.target.value) }))} /></FormField>
+                <FormField label={t("units.availableFrom")}><DateInput value={form.availableFrom ?? ""} onChange={value => setForm(f => f && ({ ...f, availableFrom: value || null }))} /></FormField>
               </div>
               <div className="flex items-center gap-3">
                 <Switch checked={form.furnished} onCheckedChange={v => setForm(f => f && ({ ...f, furnished: v }))} />
@@ -1140,7 +1089,7 @@ export default function UnitDetail() {
                     formatMilliemeBase(property.milliemeBase ?? unit.milliemeBase ?? 1000, property.locale),
                   )}
                 </p>
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {((property.milliemeKeys?.length ? property.milliemeKeys : [DEFAULT_MILLIEME_KEY])).map(k => {
                     const capacity = getMilliemeCapacityForUnit(property, units, property.id, unit.id, k);
                     const violation = milliemeViolations.find(item => item.key === k);
@@ -1150,7 +1099,7 @@ export default function UnitDetail() {
                         <div className="flex items-center gap-2">
                           <Label className="text-xs flex-1 capitalize">{k}</Label>
                           <Input
-                            type="text" inputMode="decimal" className="w-28 h-8 text-right"
+                            type="text" inputMode="decimal" className="w-28 text-right"
                             aria-invalid={invalidDraft || !!violation}
                             placeholder={`/ ${capacity.base}`}
                             value={milliemeDrafts[k] ?? ""}
@@ -1176,14 +1125,13 @@ export default function UnitDetail() {
                   })}
                 </div>
               </div>
-              <div>
-                <Label>{t("common.description")}</Label>
+              <FormField label={t("common.description")}>
                 <Textarea
                   value={form.description ?? ""}
                   onChange={e => setForm(f => f && ({ ...f, description: e.target.value }))}
                   rows={4}
                 />
-              </div>
+              </FormField>
             </div>
           )}
           {form && editSection === "financials" && (
@@ -1199,15 +1147,14 @@ export default function UnitDetail() {
                   onChange={(baseRent, rentTiers) => setForm(f => f && ({ ...f, baseRent, rentTiers }))}
                 />
               </div>
-              <div>
-                <Label>{t("units.charges")} ({property.currencyCode})</Label>
+              <FormField label={<>{t("units.charges")} ({property.currencyCode})</>}>
                 <Input type="number" value={form.baseCharges ?? ""} onChange={e => setForm(f => f && ({ ...f, baseCharges: e.target.value ? Number(e.target.value) : null }))} />
-              </div>
+              </FormField>
             </div>
           )}
           {form && editSection === "notes" && (
             <div className="space-y-4 mt-4">
-              <div><Label>{t("common.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => f && ({ ...f, notes: e.target.value }))} rows={5} /></div>
+              <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => f && ({ ...f, notes: e.target.value }))} rows={5} /></FormField>
             </div>
           )}
           <DialogFooter>
@@ -1247,16 +1194,19 @@ export default function UnitDetail() {
         />
       )}
 
-      <Dialog open={canWrite && vacateEndDialogOpen} onOpenChange={setVacateEndDialogOpen}>
+      <Dialog open={canWrite && !!vacateLease} onOpenChange={open => { if (!open) setVacateLease(null); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{t("unit.vacateLeaseEndTitle")}</DialogTitle></DialogHeader>
           <p className="text-xs text-muted-foreground">{t("unit.vacateLeaseEndDescription")}</p>
           <div className="space-y-3 mt-3">
-            <div><Label>{t("lease.endDialog.endDate")}</Label><DateInput value={vacateEndDate} onChange={setVacateEndDate} /></div>
+            <FormField label={t("lease.endDialog.endDate")} error={vacateDateError}>
+              <DateInput value={vacateEndDate} onChange={setVacateEndDate} max={today} disabled={vacating} />
+            </FormField>
+            {vacateLease && <LeaseClosureWarnings lease={vacateLease} endDate={vacateEndDate} />}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setVacateEndDialogOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={confirmVacateWithLeaseEnd} disabled={!vacateEndDate}>{t("occupancy.makeVacantAction")}</Button>
+            <Button variant="outline" onClick={() => setVacateLease(null)}>{t("action.cancel")}</Button>
+            <Button onClick={confirmVacateWithLeaseEnd} disabled={!vacateEndDate || !!vacateDateError || vacating}>{t("occupancy.makeVacantAction")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

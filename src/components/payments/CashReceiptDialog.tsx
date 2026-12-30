@@ -1,3 +1,4 @@
+import { FormField } from "@/components/shared/FormField";
 import { useEffect, useState } from "react";
 import { localTodayISO } from "@/lib/calendarToday";
 import { useAppData } from "@/context/AppContext";
@@ -17,6 +18,7 @@ import type { CashReceiptSourceType } from "@/types/receivables";
 import { parsePositiveMoney, positiveMoneyIssue } from "@/lib/validation";
 import { receiptCurrencyChoices } from "@/lib/currencies";
 import { leaseIncludesTenant } from "@/lib/reconciliation";
+import { useReceiptSubmission } from "./useReceiptSubmission";
 import { toast as sonnerToast } from "sonner";
 
 interface CashReceiptDialogProps {
@@ -37,7 +39,7 @@ export function CashReceiptDialog({
   const [date, setDate] = useState(localTodayISO());
   const [amount, setAmount] = useState("");
   const [amountTouched, setAmountTouched] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const { saving, submit } = useReceiptSubmission(open);
   const [currencyCode, setCurrencyCode] = useState("");
   const [currencyError, setCurrencyError] = useState(false);
   const [tenantId, setTenantId] = useState(prefillTenantId ?? "");
@@ -55,7 +57,6 @@ export function CashReceiptDialog({
       setDate(localTodayISO());
       setAmount("");
       setAmountTouched(false);
-      setSaving(false);
       setCurrencyCode("");
       setCurrencyError(false);
       setTenantId(prefillTenantId ?? "");
@@ -93,9 +94,9 @@ export function CashReceiptDialog({
       sonnerToast.error(t("common.validationError"), { description: t("payments.dialog.currencyRequired") });
       return;
     }
-    setSaving(true);
     try {
-      await createCashReceiptPersisted({
+      const saved = await submit(submission => createCashReceiptPersisted({
+      ...submission,
       tenantId: tenantId || null,
       leaseId: leaseId || null,
       propertyId: selectedLease?.propertyId ?? null,
@@ -117,25 +118,23 @@ export function CashReceiptDialog({
       notes,
       importBatchId: null,
       rawBankTransactionId: null,
-      }, autoAllocate);
+      }, autoAllocate));
+      if (!saved) return;
     } catch (err) {
       sonnerToast.error(t("common.validationError"), {
         description: err instanceof Error ? err.message : "Cash receipt could not be saved.",
       });
       return;
-    } finally {
-      setSaving(false);
     }
     onOpenChange(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={value => { if (!saving) onOpenChange(value); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>{t("payments.dialog.recordTitle")}</DialogTitle></DialogHeader>
         <div className="space-y-4 mt-4">
-          <div>
-            <Label>{t("payments.dialog.sourceType")}</Label>
+          <FormField label={t("payments.dialog.sourceType")}>
             <Select value={sourceType} onValueChange={v => setSourceType(v as CashReceiptSourceType)}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -144,11 +143,10 @@ export function CashReceiptDialog({
                 ))}
               </SelectContent>
             </Select>
-          </div>
-          <div>
-            <Label>{t("payments.dialog.paymentDate")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.paymentDate")}>
             <DateInput value={date} onChange={setDate} />
-          </div>
+          </FormField>
           <div>
             <Label htmlFor="receipt-amount">{t("payments.dialog.amountReceived")}{currency ? ` (${currency})` : ""} *</Label>
             <Input id="receipt-amount" type="text" inputMode="decimal" value={amount}
@@ -171,8 +169,7 @@ export function CashReceiptDialog({
               )}
             </div>
           {!lockTenant && (
-            <div>
-              <Label>{t("payments.dialog.tenantOptional")}</Label>
+            <FormField label={t("payments.dialog.tenantOptional")}>
               <Select value={tenantId || "__none__"} onValueChange={v => { const nv = v === "__none__" ? "" : v; setTenantId(nv); setLeaseId(""); setCurrencyCode(""); }}>
                 <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectTenant")} /></SelectTrigger>
                 <SelectContent>
@@ -182,10 +179,9 @@ export function CashReceiptDialog({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
           )}
-          <div>
-            <Label>{t("payments.dialog.leaseOptional")}</Label>
+          <FormField label={t("payments.dialog.leaseOptional")}>
             <Select value={leaseId || "__none__"} onValueChange={v => { setLeaseId(v === "__none__" ? "" : v); setCurrencyCode(""); }}>
               <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectLease")} /></SelectTrigger>
               <SelectContent>
@@ -196,27 +192,22 @@ export function CashReceiptDialog({
                 })}
               </SelectContent>
             </Select>
-          </div>
-          <div>
-            <Label>{t("payments.dialog.reference")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.reference")}>
             <Input value={reference} onChange={e => setReference(e.target.value)} placeholder={t("payments.dialog.referencePh")} />
-          </div>
-          <div>
-            <Label>{t("payments.dialog.payerName")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.payerName")}>
             <Input value={payerName} onChange={e => setPayerName(e.target.value)} />
-          </div>
-          <div>
-            <Label>{t("payments.dialog.payerIban")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.payerIban")}>
             <Input value={payerIban} onChange={e => setPayerIban(e.target.value)} placeholder={t("payments.dialog.ibanPh")} />
-          </div>
-          <div>
-            <Label>{t("payments.dialog.remittance")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.remittance")}>
             <Input value={remittance} onChange={e => setRemittance(e.target.value)} />
-          </div>
-          <div>
-            <Label>{t("payments.dialog.notes")}</Label>
+          </FormField>
+          <FormField label={t("payments.dialog.notes")}>
             <Textarea value={notes} onChange={e => setNotes(e.target.value)} rows={2} />
-          </div>
+          </FormField>
           <div className="flex items-center justify-between">
             <Label>{t("payments.dialog.autoAllocate")}</Label>
             <Switch checked={autoAllocate} onCheckedChange={setAutoAllocate} />

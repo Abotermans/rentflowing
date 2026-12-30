@@ -20,7 +20,7 @@ import type { Property } from "@/types";
 
 export default function CostsAllocations() {
   const {
-    costEntries, costAllocationResults, properties, units,
+    costEntries, costAllocationResults, properties, units, allocationRules,
     getPropertyById, getUnitById,
   } = useAppData();
   const { t } = useSettings();
@@ -32,8 +32,8 @@ export default function CostsAllocations() {
   const { sort: ubSort, toggle: ubToggle } = useTableSort<UBKey>();
 
   const overview = useMemo(
-    () => buildCostOverview(costEntries, costAllocationResults, properties, units),
-    [costEntries, costAllocationResults, properties, units],
+    () => buildCostOverview(costEntries, costAllocationResults, properties, units, allocationRules),
+    [costEntries, costAllocationResults, properties, units, allocationRules],
   );
   const propertyBreakdown = overview.properties;
   const unitBurden = overview.units;
@@ -113,7 +113,12 @@ export default function CostsAllocations() {
                       <TableCell className="text-sm text-muted-foreground">{prop?.name ?? "—"}</TableCell>
                       <TableCell className="text-right font-mono text-sm text-muted-foreground">{display(pb.charges, prop)}</TableCell>
                       <TableCell className="text-right font-mono text-sm text-muted-foreground">{display(pb.taxes, prop)}</TableCell>
-                      <TableCell className="text-right font-mono text-sm text-muted-foreground">{display(pb.total, prop)}</TableCell>
+                      <TableCell className="text-right font-mono text-sm text-muted-foreground">
+                        {display(pb.total, prop)}
+                        {pb.propertyOnly?.length && <div className="text-xs">
+                          {t("costs.propertyLevel")}: {display(pb.propertyOnly, prop)}
+                        </div>}
+                      </TableCell>
                     </TableRow>
                   );
                 })}

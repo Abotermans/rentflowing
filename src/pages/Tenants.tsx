@@ -1,17 +1,20 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState } from "react";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { Users, Plus, Search, Pencil, User, Building2 } from "lucide-react";
+import { Users, Pencil, User, Building2 } from "lucide-react";
 import { EmptyState } from "@/components/shared/EmptyState";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { MultiSelectFilter } from "@/components/ui/multi-select-filter";
 import { TENANT_STATUS_ICONS } from "@/lib/filterIcons";
 import { UserCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import { Tenant, TenantStatus, TenantKind, getTenantFullName } from "@/types";
 import { useSettings } from "@/context/SettingsContext";
 import { useTableSort, sortRows } from "@/hooks/use-table-sort";
@@ -32,6 +35,7 @@ export default function Tenants() {
   const { tenants, leases, units } = useAppData();
   const { t } = useSettings();
   const canWrite = usePortfolioWriteAccess();
+  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState<string[]>([]);
   const [filterKind, setFilterKind] = useState<string[]>([]);
@@ -45,13 +49,7 @@ export default function Tenants() {
   const openEdit = (tenant: Tenant) => { if (!canWrite) return; setEditingTenant(tenant); setSheetOpen(true); };
 
   const filtered = tenants.filter(tn => {
-    const name = getTenantFullName(tn).toLowerCase();
-    const q = search.toLowerCase();
-    const matchSearch =
-      !q ||
-      name.includes(q) ||
-      tn.email.toLowerCase().includes(q) ||
-      (tn.companyName ?? "").toLowerCase().includes(q);
+    const matchSearch = matchesRecord(search, getTenantFullName(tn), tn.email, tn.companyName, tn.phone);
     const matchStatus = filterStatus.length === 0 || filterStatus.includes(tn.status);
     const matchKind = filterKind.length === 0 || filterKind.includes(tn.kind);
     return matchSearch && matchStatus && matchKind;
@@ -82,21 +80,12 @@ export default function Tenants() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("tenants.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("tenants.add")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("tenants.title")}
+        search={search} onSearch={setSearch} placeholder={t("tenants.searchPlaceholder")}
+        action={t("tenants.add")} onAdd={canWrite ? openAdd : undefined} />
 
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
           <MultiSelectFilter
             label={t("filter.status")}
             icon={UserCheck}
@@ -115,18 +104,22 @@ export default function Tenants() {
             ]}
           />
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("tenants.title").toLowerCase()}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "table.tenant" : "tenants.title").toLowerCase()}
         </span>
       </div>
 
       {tenants.length === 0 ? (
         <EmptyState icon={Users} title={t("tenants.empty")} description={t("tenants.emptyDesc")} actionLabel={canWrite ? t("tenants.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterStatus([]);
+          setFilterKind([]);
+        }} />
       ) : (
         <Card>
-          <Table>
+          <RecordTable summary={["name", "status", "email", "unit"]}>
             <TableHeader>
               <TableRow>
                 <SortableTableHead className="w-[1%] whitespace-nowrap" sortKey="name" sort={sort} onSort={toggle}>{t("tenants.name")}</SortableTableHead>
@@ -151,8 +144,8 @@ export default function Tenants() {
                 ).values());
                 const unit = linkedUnits[0];
                 return (
-                  <TableRow key={tenant.id} className="cursor-pointer" onClick={() => window.location.href = `/tenants/${tenant.id}`}>
-                    <TableCell className="w-[1%] whitespace-nowrap font-medium">{getTenantFullName(tenant)}</TableCell>
+                  <TableRow key={tenant.id} className="cursor-pointer" onClick={() => navigate(`/tenants/${tenant.id}`)}>
+                    <TableCell className="w-[1%] whitespace-nowrap font-medium"><Link to={`/tenants/${tenant.id}`} className="hover:text-primary" onClick={e => e.stopPropagation()}>{getTenantFullName(tenant)}</Link></TableCell>
                     <TableCell>
                       <Badge variant="outline" className="gap-1 font-normal">
                         {tenant.kind === "corporation"
@@ -202,13 +195,13 @@ export default function Tenants() {
                       </div>
                     </TableCell>
                     {canWrite && <TableCell className="text-right">
-                      <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${getTenantFullName(tenant)}`} onClick={e => { e.stopPropagation(); openEdit(tenant); }}><Pencil className="h-3.5 w-3.5" /></Button>
+                      <Button variant="ghost" size="icon" aria-label={`Edit ${getTenantFullName(tenant)}`} onClick={e => { e.stopPropagation(); openEdit(tenant); }}><Pencil className="h-3.5 w-3.5" /></Button>
                     </TableCell>}
                   </TableRow>
                 );
               })}
             </TableBody>
-          </Table>
+          </RecordTable>
           <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </Card>
       )}

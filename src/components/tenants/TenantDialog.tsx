@@ -168,8 +168,7 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
             <DialogTitle>{editingTenant ? t("tenants.edit") : t("tenants.add")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 mt-6">
-            <div>
-              <Label>{t("tenants.kind")} *</Label>
+            <FormField label={t("tenants.kind")} required>
               <Select
                 value={form.kind}
                 onValueChange={v => setForm(f => ({ ...f, kind: v as TenantKind }))}
@@ -181,11 +180,11 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
                   <SelectItem value="corporation">{t("tenants.kind.corporation")}</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
 
             {form.kind === "individual" ? (
               <>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <FormField label={t("tenants.firstName")} required error={errors.firstName}>
                     <Input value={form.firstName} aria-invalid={!!errors.firstName} onChange={e => setForm(f => ({ ...f, firstName: e.target.value }))} />
                   </FormField>
@@ -196,15 +195,15 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
               </>
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <FormField label={t("tenants.companyName")} required error={errors.companyName}>
                     <Input value={form.companyName ?? ""} aria-invalid={!!errors.companyName} onChange={e => setForm(f => ({ ...f, companyName: e.target.value || null }))} />
                   </FormField>
-                  <div><Label>{t("tenants.legalForm")}</Label><Input value={form.legalForm ?? ""} placeholder="SARL, SAS, SCI…" onChange={e => setForm(f => ({ ...f, legalForm: e.target.value || null }))} /></div>
+                  <FormField label={t("tenants.legalForm")}><Input value={form.legalForm ?? ""} placeholder="SARL, SAS, SCI…" onChange={e => setForm(f => ({ ...f, legalForm: e.target.value || null }))} /></FormField>
                 </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <div><Label>{t("tenants.registrationNumber")}</Label><Input value={form.registrationNumber ?? ""} onChange={e => setForm(f => ({ ...f, registrationNumber: e.target.value || null }))} /></div>
-                  <div><Label>{t("tenants.vatNumber")}</Label><Input value={form.vatNumber ?? ""} onChange={e => setForm(f => ({ ...f, vatNumber: e.target.value || null }))} /></div>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <FormField label={t("tenants.registrationNumber")}><Input value={form.registrationNumber ?? ""} onChange={e => setForm(f => ({ ...f, registrationNumber: e.target.value || null }))} /></FormField>
+                  <FormField label={t("tenants.vatNumber")}><Input value={form.vatNumber ?? ""} onChange={e => setForm(f => ({ ...f, vatNumber: e.target.value || null }))} /></FormField>
                 </div>
               </>
             )}
@@ -212,11 +211,10 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
             <FormField label={t("tenants.email")} required error={errors.email}>
               <Input type="email" value={form.email} aria-invalid={!!errors.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} />
             </FormField>
-            <div><Label>{t("tenants.phone")}</Label><Input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} /></div>
-
-            <div className="grid grid-cols-2 gap-4">
+            <FormField label={t("tenants.phone")}><Input value={form.phone} onChange={e => setForm(f => ({ ...f, phone: e.target.value }))} /></FormField>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {form.kind === "individual" ? (
-                <div><Label>{t("tenants.dateOfBirth")}</Label><DateInput value={form.dateOfBirth ?? ""} onChange={value => setForm(f => ({ ...f, dateOfBirth: value || null }))} /></div>
+                <FormField label={t("tenants.dateOfBirth")}><DateInput value={form.dateOfBirth ?? ""} onChange={value => setForm(f => ({ ...f, dateOfBirth: value || null }))} /></FormField>
               ) : <div />}
               <div title={linkedStatus ? t("tenants.statusLinkedLeases") : undefined}><Label>{t("filter.status")} *</Label>
                 <Select value={form.status} disabled={!!linkedStatus} onValueChange={v => setForm(f => ({ ...f, status: v as TenantStatus }))}>
@@ -228,17 +226,16 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
             </div>
 
             {form.kind === "individual" && (
-              <div><Label>{t("tenants.identificationNumber")}</Label><Input value={form.identificationNumber ?? ""} onChange={e => setForm(f => ({ ...f, identificationNumber: e.target.value || null }))} /></div>
+              <FormField label={t("tenants.identificationNumber")}><Input value={form.identificationNumber ?? ""} onChange={e => setForm(f => ({ ...f, identificationNumber: e.target.value || null }))} /></FormField>
             )}
-            <div>
-              <Label>{form.kind === "corporation" ? t("tenants.registeredAddress") : t("tenants.currentAddress")}</Label>
+            <FormField label={<>{form.kind === "corporation" ? t("tenants.registeredAddress") : t("tenants.currentAddress")}</>}>
               <Textarea value={form.currentAddress ?? ""} onChange={e => setForm(f => ({ ...f, currentAddress: e.target.value || null }))} rows={2} />
-            </div>
+            </FormField>
 
             {form.kind === "corporation" && (
               <div className="space-y-3 pt-2 border-t">
                 <p className="text-sm font-medium text-foreground">{t("tenants.mainContact")}</p>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <FormField label={t("tenants.firstName")} required error={errors.contactFirstName}>
                     <Input value={form.contactFirstName ?? ""} aria-invalid={!!errors.contactFirstName} onChange={e => setForm(f => ({ ...f, contactFirstName: e.target.value || null }))} />
                   </FormField>
@@ -246,11 +243,11 @@ export function TenantDialog({ open, onOpenChange, editingTenant = null }: Tenan
                     <Input value={form.contactLastName ?? ""} aria-invalid={!!errors.contactLastName} onChange={e => setForm(f => ({ ...f, contactLastName: e.target.value || null }))} />
                   </FormField>
                 </div>
-                <div><Label>{t("tenants.contactRole")}</Label><Input value={form.contactRole ?? ""} placeholder="CEO, Property manager…" onChange={e => setForm(f => ({ ...f, contactRole: e.target.value || null }))} /></div>
+                <FormField label={t("tenants.contactRole")}><Input value={form.contactRole ?? ""} placeholder="CEO, Property manager…" onChange={e => setForm(f => ({ ...f, contactRole: e.target.value || null }))} /></FormField>
               </div>
             )}
 
-            <div><Label>{t("common.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>

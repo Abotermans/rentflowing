@@ -1,3 +1,5 @@
+import { FormField } from "@/components/shared/FormField";
+import { LoadingState } from "@/components/shared/PageState";
 import { useEffect, useRef, useState } from "react";
 import { CircleAlert, RotateCcw, UserCircle } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -207,12 +209,12 @@ export default function Profile() {
   };
 
   if (loading || (userId !== loadedUserId && !profileLoadError)) {
-    return <div className="text-sm text-muted-foreground">{t("common.loading")}</div>;
+    return <LoadingState />;
   }
 
   if (profileLoadError) return (
     <div className="max-w-3xl space-y-6">
-      <h1 className="text-2xl font-bold">{t("profile.title")}</h1>
+      <h1 className="page-title">{t("profile.title")}</h1>
       <div role="alert" className="flex flex-wrap items-start gap-3 rounded-md border border-destructive/40 bg-destructive/5 p-4">
         <CircleAlert className="mt-0.5 h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
         <div className="min-w-0 flex-1 space-y-1">
@@ -247,11 +249,11 @@ export default function Profile() {
             <CardHeader><CardTitle>{t("profile.personalTitle")}</CardTitle></CardHeader>
             <CardContent>
               <form onSubmit={saveProfile} className="space-y-4">
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-2"><Label htmlFor="fn">{t("profile.firstName")}</Label><Input id="fn" value={firstName} onChange={(e) => setFirstName(e.target.value)} /></div>
-                  <div className="space-y-2"><Label htmlFor="ln">{t("profile.lastName")}</Label><Input id="ln" value={lastName} onChange={(e) => setLastName(e.target.value)} /></div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <FormField htmlFor="fn" label={t("profile.firstName")}><Input id="fn" value={firstName} onChange={(e) => setFirstName(e.target.value)} /></FormField>
+                  <FormField htmlFor="ln" label={t("profile.lastName")}><Input id="ln" value={lastName} onChange={(e) => setLastName(e.target.value)} /></FormField>
                 </div>
-                <div className="space-y-2"><Label htmlFor="ph">{t("profile.phone")}</Label><Input id="ph" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
+                <FormField htmlFor="ph" label={t("profile.phone")}><Input id="ph" value={phone} onChange={(e) => setPhone(e.target.value)} /></FormField>
                 <Button type="submit" disabled={busy}>{t("action.save")}</Button>
               </form>
             </CardContent>
@@ -272,8 +274,8 @@ export default function Profile() {
             <CardHeader><CardTitle>{t("profile.passwordTitle")}</CardTitle></CardHeader>
             <CardContent>
               <form onSubmit={changePassword} className="space-y-4">
-                <div className="space-y-2"><Label htmlFor="cp">{t("profile.currentPassword")}</Label><Input id="cp" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required /></div>
-                <div className="space-y-2"><Label htmlFor="np">{t("profile.newPassword")}</Label><Input id="np" type="password" autoComplete="new-password" minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required /></div>
+                <FormField htmlFor="cp" label={t("profile.currentPassword")}><Input id="cp" type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} required /></FormField>
+                <FormField htmlFor="np" label={t("profile.newPassword")}><Input id="np" type="password" autoComplete="new-password" minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required /></FormField>
                 <Button type="submit" disabled={busy || !currentPassword || newPassword.length < 8}>{t("profile.updatePassword")}</Button>
               </form>
             </CardContent>

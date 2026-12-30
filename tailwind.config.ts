@@ -59,6 +59,7 @@ export default {
         warning: {
           DEFAULT: "hsl(var(--warning))",
           foreground: "hsl(var(--warning-foreground))",
+          ink: "hsl(var(--warning-ink))",
         },
         sidebar: {
           DEFAULT: "hsl(var(--sidebar-background))",

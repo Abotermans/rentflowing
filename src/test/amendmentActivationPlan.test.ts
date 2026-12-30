@@ -4,7 +4,8 @@ import type { LeaseAmendment, LeaseAmendmentChange } from "@/types/amendments";
 import type { ReceivableItem } from "@/types/receivables";
 import type { IntegrityState } from "@/lib/integrity/types";
 import { planAmendmentActivation } from "@/lib/amendmentActivationPlan";
-import { getEffectiveLeaseTerms } from "@/lib/amendments";
+import { canSchedule, getEffectiveLeaseTerms } from "@/lib/amendments";
+import { generateServerSchedule } from "@/lib/serverReceivableSchedule";
 import { validateAmendment } from "@/lib/integrity/amendmentIntegrity";
 import {
   isCompleteAmendmentActivationResponse,
@@ -12,6 +13,7 @@ import {
   toAmendmentActivationRpcArgs,
 } from "@/lib/serverAmendmentActivation";
 import { runDueAmendmentJob } from "@/lib/serverAmendmentJob";
+import { cashOutlook } from "@/lib/loans/forecast";
 
 const lease = {
   id: "lease-1", leaseReference: "LEASE-1", propertyId: "property-1",
@@ -72,6 +74,18 @@ function serverRows() {
 }
 
 describe("scheduled amendment activation plan", () => {
+  it("previews the scheduled six-month formula without changing the live schedule", () => {
+    const source = { ...state(), receivableItems: [] };
+    const before = JSON.stringify(source);
+    for (const scope of [undefined, { propertyId: property.id, unitId: unit.id }]) {
+      const { byCurrency, warnings } = cashOutlook(source, [], [], "2026-04-01", scope);
+      expect([...warnings]).toEqual([]);
+      expect(byCurrency.get("EUR")?.map(m => m.income)).toEqual([
+        12000, 72000, 0, 0, 0, 0, 0, 24000, 0, 0, 0, 0,
+      ]);
+    }
+    expect(JSON.stringify(source)).toBe(before);
+  });
   it("rejects impossible amendment and signed dates", () => {
     const invalidEffective = validateAmendment(
       { ...amendment, effectiveDate: "2026-02-30" }, [formulaChange], state(), "2026-05-01",
@@ -379,9 +393,24 @@ describe("scheduled amendment activation plan", () => {
     });
   });
 
-  it("starts the new formula at the effective date and preserves earlier or paid periods", () => {
+  it("rejects the formerly accepted six-month bill covering a linked June payment of unknown duration", () => {
+    const source = state();
+    const before = structuredClone(source);
+    expect(planAmendmentActivation(amendment.id, source, {
+      businessDate: amendment.effectiveDate, timestamp: amendment.effectiveDate,
+      genId: () => "new", receivableLeadDays: 15,
+    })).toMatchObject({ ok: false, reason: expect.stringContaining("billed receivable") });
+    expect(source).toEqual(before);
+  });
+
+  it("starts the new formula at the effective date and preserves earlier paid periods", () => {
     let sequence = 0;
-    const result = planAmendmentActivation(amendment.id, state(), {
+    const result = planAmendmentActivation(amendment.id, {
+      ...state(), receivableItems: [
+        ...state().receivableItems.slice(0, 2),
+        { ...existing("protected", "2026-03-01", 100), cycleEndDate: "2026-03-31", status: "paid" },
+      ],
+    }, {
       businessDate: "2026-05-01", timestamp: "2026-05-01",
       genId: () => `new-${++sequence}`, receivableLeadDays: 15,
     });
@@ -395,6 +424,80 @@ describe("scheduled amendment activation plan", () => {
     expect(result.plan.freshReceivables.some(item => item.dueDate === "2026-05-01")).toBe(true);
     expect(result.plan.freshReceivables.every(item => item.dueDate >= amendment.effectiveDate)).toBe(true);
   });
+
+  it.each([
+    [3, 1, "2026-04", "2026-06-30"],
+    [1, 3, "2026-04", "2026-04-30"],
+    [1, 3, "2026-05", "2026-05-31"],
+    [1, 3, "2026-08", "2026-08-31"],
+  ] as const)("rejects %i to %i with incompatible paid coverage in %s, including beyond lead time",
+    (before, after, period, end) => {
+      const target = { ...amendment, title: "Frequency", effectiveDate: "2026-04-01" };
+      const change = { ...formulaChange, oldValue: before, newValue: after };
+      const paid = {
+        ...existing("paid", period + "-01", 1000 * before), expectedAmount: 1000 * before,
+        status: "paid" as const, outstandingAmount: 0, cycleEndDate: end,
+      };
+      const source = {
+        ...state([change]), amendments: [target], receivableItems: [paid],
+        leases: [{ ...lease, rentFormula: before, monthlyRent: 1000 }],
+        leaseUnitAssignments: [{ ...assignment, rentShare: 1000 }],
+      };
+      expect(canSchedule(target, [change], source).ok).toBe(false);
+      for (const businessDate of ["2026-04-01", "2026-04-02"]) {
+        expect(planAmendmentActivation(target.id, source, {
+          businessDate, timestamp: businessDate, genId: () => "new", receivableLeadDays: 0,
+        })).toMatchObject({ ok: false, reason: expect.stringContaining("billed receivable") });
+      }
+      expect(source.receivableItems[0]).toBe(paid);
+    });
+
+  it("rejects a mid-cycle future formula before any invoices have been generated", () => {
+    const target = { ...amendment, status: "draft" as const, title: "Quarterly", effectiveDate: "2026-03-15" };
+    const source = { ...state(), amendments: [target], receivableItems: [] };
+    expect(canSchedule(target, [formulaChange], source)).toMatchObject({
+      ok: false, reason: expect.stringContaining("billing cycle boundary"),
+    });
+    expect(canSchedule({ ...target, effectiveDate: "2026-04-01" }, [formulaChange], source).ok).toBe(true);
+  });
+
+  it.each(["2026-12-31", "2027-01-01", "2027-01-02"])(
+    "agrees with scheduled billing on missing indices effective %s", date => {
+      const settings = {
+        indexationEnabled: true, indexationBaseDate: lease.startDate, indexationBaseIndex: 100,
+        indexationCurrentIndex: null, indexationCapPercent: null, indexationRoundingMode: "nearest-cent",
+      };
+      const change = {
+        ...formulaChange, fieldName: "indexationSettings" as const,
+        oldValue: { ...settings, indexationEnabled: false }, newValue: settings,
+      };
+      const target = { ...amendment, effectiveDate: date };
+      const source = {
+        ...state([change]), leases: [{ ...lease, endDate: "2027-03-31" }],
+        amendments: [target], receivableItems: [], leaseUnitAssignments: [{ ...assignment, endDate: "2027-03-31" }],
+      };
+      const activate = (lead: number) => planAmendmentActivation(target.id, source, {
+        businessDate: date, timestamp: date, genId: () => "new", receivableLeadDays: lead,
+      });
+      const result = activate(0);
+      if (date >= "2027-01-01") {
+        expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("missing-index-values") });
+        return;
+      }
+      expect(result.ok).toBe(true);
+      expect(activate(1)).toMatchObject({ ok: false, reason: expect.stringContaining("missing-index-values") });
+      if (!result.ok) return;
+      const args = toAmendmentActivationRpcArgs(target.id, "portfolio", result);
+      const schedule = (leadDays: number) => generateServerSchedule({
+        lease: args.p_lease as Record<string, unknown>, units: serverRows().units,
+        assignments: [{ ...assignment, endDate: "2027-03-31" }],
+        amendments: args.p_amendments as Record<string, unknown>[], changes: [change],
+        currencyCode: "EUR", businessDate: date, genId: () => "new", leadDays,
+      });
+      expect(schedule(0).filter(row => row.itemType === "rent")).toHaveLength(12);
+      expect(() => schedule(1)).toThrow("missing-index-values");
+    },
+  );
 
   it("refuses a formula change through an advance cycle already billed before activation", () => {
     const paidCycle = {
@@ -527,7 +630,7 @@ describe("scheduled amendment activation plan", () => {
       getLeadDays: async () => 15,
       activate: async args => { activated.push(args); },
     }, "2026-05-01", () => "new-1");
-    expect(result).toEqual({ amendmentsExamined: 1, activatedAmendments: 1, incompleteAmendmentIds: [] });
+    expect(result).toEqual({ amendmentsExamined: 1, activatedAmendments: 1, incompleteAmendmentIds: [], blockedLeaseIds: [] });
     expect(activated).toHaveLength(1);
     expect(activated[0].p_target_amendment_id).toBe(amendment.id);
   });
@@ -554,7 +657,7 @@ describe("scheduled amendment activation plan", () => {
     }, "2026-05-01", () => "new-1");
     expect(result).toEqual({
       amendmentsExamined: 1, activatedAmendments: 0,
-      incompleteAmendmentIds: [amendment.id],
+      incompleteAmendmentIds: [amendment.id], blockedLeaseIds: [lease.id],
     });
     expect(activate).not.toHaveBeenCalled();
   });
@@ -571,7 +674,7 @@ describe("scheduled amendment activation plan", () => {
       getLeadDays: async () => 15,
       activate,
     }, "2026-05-01");
-    expect(result).toEqual({ amendmentsExamined: 0, activatedAmendments: 0, incompleteAmendmentIds: [] });
+    expect(result).toEqual({ amendmentsExamined: 0, activatedAmendments: 0, incompleteAmendmentIds: [], blockedLeaseIds: [] });
     expect(activate).not.toHaveBeenCalled();
   });
 
@@ -590,7 +693,7 @@ describe("scheduled amendment activation plan", () => {
     expect(loaded).toEqual(["first", "other"]);
     expect(result).toEqual({
       amendmentsExamined: 3, activatedAmendments: 0,
-      incompleteAmendmentIds: ["first", "other", "later"],
+      incompleteAmendmentIds: ["first", "other", "later"], blockedLeaseIds: ["lease-1", "lease-2"],
     });
   });
 });

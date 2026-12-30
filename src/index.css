@@ -4,53 +4,63 @@
 
 @layer base {
   :root {
+    --control-height: 2.25rem;
+    --field-gap: 0.375rem;
+    --table-cell-x: 0.75rem;
+    --table-cell-y: 0.5rem;
     --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
+    --foreground: 240 10% 12%;
+    --workspace: 240 20% 98%;
+    --action: 240 8% 15%;
+    --action-foreground: 0 0% 100%;
+    --chart-collected: 168 65% 35%;
+    --chart-reserved: 38 92% 50%;
 
     --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
+    --card-foreground: 240 10% 12%;
 
     --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
+    --popover-foreground: 240 10% 12%;
 
-    --primary: 221 83% 53%;
-    --primary-foreground: 210 40% 98%;
+    --primary: 255 67% 51%;
+    --primary-foreground: 0 0% 100%;
 
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 240 8% 96%;
+    --secondary-foreground: 240 10% 16%;
 
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
+    --muted: 240 8% 96%;
+    --muted-foreground: 240 4% 43%;
 
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
+    --accent: 255 75% 97%;
+    --accent-foreground: 255 67% 40%;
 
-    --destructive: 0 84.2% 60.2%;
+    --destructive: 0 70% 40%;
     --destructive-foreground: 210 40% 98%;
 
-    --success: 142 76% 36%;
+    --success: 142 65% 25%;
     --success-foreground: 0 0% 100%;
 
     --neutral: 220 14% 96%;
     --neutral-foreground: 220 9% 26%;
 
-    --warning: 38 92% 50%;
+    --warning: 38 92% 27%;
     --warning-foreground: 0 0% 100%;
+    --warning-ink: 38 92% 28%;
 
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 221 83% 53%;
+    --border: 240 7% 91%;
+    --input: 240 7% 87%;
+    --ring: 255 67% 51%;
 
     --radius: 0.5rem;
 
-    --sidebar-background: 220 14% 96%;
-    --sidebar-foreground: 220 9% 26%;
-    --sidebar-primary: 221 83% 53%;
+    --sidebar-background: 0 0% 100%;
+    --sidebar-foreground: 240 5% 30%;
+    --sidebar-primary: 255 67% 51%;
     --sidebar-primary-foreground: 0 0% 100%;
-    --sidebar-accent: 220 13% 91%;
-    --sidebar-accent-foreground: 220 9% 15%;
-    --sidebar-border: 220 13% 91%;
-    --sidebar-ring: 221 83% 53%;
+    --sidebar-accent: 255 80% 96%;
+    --sidebar-accent-foreground: 255 67% 40%;
+    --sidebar-border: 240 7% 91%;
+    --sidebar-ring: 255 67% 51%;
 
     --shadow-surface: 0 1px 2px 0 rgb(15 23 42 / 0.05);
     --shadow-floating: 0 4px 6px -1px rgb(15 23 42 / 0.08), 0 2px 4px -2px rgb(15 23 42 / 0.08);
@@ -58,6 +68,11 @@
   }
 
   .dark {
+    --workspace: 240 10% 8%;
+    --action: 240 8% 92%;
+    --action-foreground: 240 10% 12%;
+    --chart-collected: 168 56% 55%;
+    --chart-reserved: 38 92% 50%;
     --background: 222.2 84% 4.9%;
     --foreground: 210 40% 98%;
 
@@ -90,6 +105,7 @@
 
     --warning: 38 92% 50%;
     --warning-foreground: 0 0% 100%;
+    --warning-ink: 38 92% 68%;
 
     --border: 217.2 32.6% 17.5%;
     --input: 217.2 32.6% 17.5%;
@@ -163,8 +179,40 @@
 }
 
 @layer components {
+  .form-field {
+    @apply min-w-0 space-y-[var(--field-gap)];
+  }
+
+  .form-field > label {
+    @apply block text-sm font-medium leading-5;
+  }
+
+  .field-hint {
+    @apply text-xs leading-4 text-muted-foreground;
+  }
+
+  .field-error {
+    @apply text-xs font-medium leading-4 text-destructive;
+  }
+
   .page-shell {
-    @apply space-y-6;
+    @apply min-w-0 space-y-4 sm:space-y-5;
+  }
+
+  [data-form-body] :is(fieldset, .grid > *) {
+    min-width: 0;
+  }
+
+  [data-form-body] div:not([class*="space-y-"], .form-field) > label:first-child:has(+ :is(input, textarea, [role="combobox"])) {
+    @apply block mb-[var(--field-gap)];
+  }
+
+  [data-form-body] p.text-destructive {
+    @apply text-xs font-medium leading-4;
+  }
+
+  [data-form-body] label {
+    line-height: 1.25rem;
   }
 
   .page-title {
@@ -177,6 +225,116 @@
 
   .data-reference {
     @apply font-mono text-xs tabular-nums text-muted-foreground;
+  }
+
+  .workspace {
+    background: hsl(var(--workspace));
+  }
+
+  .dashboard-chart {
+    @apply h-56 min-w-0 w-full sm:h-64;
+  }
+
+  .dashboard-metric {
+    @apply min-w-0 rounded-lg border bg-card px-4 py-4 shadow-[var(--shadow-surface)] sm:px-5 sm:py-5;
+  }
+}
+
+@media (min-width: 768px) and (max-height: 760px) {
+  [data-sidebar="header"] { gap: 0.5rem; }
+  [data-sidebar="group-label"] { height: 1.5rem; }
+  [data-sidebar="menu-button"] { height: 2rem; }
+}
+
+.status-pill[data-tone="success"] {
+  --fill: 151 60% 90%;
+  --ink: 158 70% 22%;
+  --signal: 155 58% 40%;
+}
+.status-pill[data-tone="warning"] {
+  --fill: 36 95% 89%;
+  --ink: 26 80% 29%;
+  --signal: 29 86% 54%;
+}
+.status-pill[data-tone="danger"] {
+  --fill: 348 90% 93%;
+  --ink: 345 68% 35%;
+  --signal: 349 77% 60%;
+}
+.status-pill[data-tone="info"] {
+  --fill: 256 80% 94%;
+  --ink: 256 53% 40%;
+  --signal: 255 70% 63%;
+}
+.status-pill[data-tone="sent"] {
+  --fill: 202 85% 92%;
+  --ink: 204 70% 29%;
+  --signal: 201 75% 48%;
+}
+.status-pill[data-tone="neutral"] {
+  --fill: 222 18% 94%;
+  --ink: 220 12% 33%;
+  --signal: 220 10% 54%;
+}
+.status-pill {
+  background-color: hsl(var(--fill));
+  color: hsl(var(--ink));
+  border-color: hsl(var(--signal) / 0.2);
+}
+.dark .status-pill {
+  background-color: hsl(var(--ink));
+  color: hsl(var(--fill));
+}
+
+.record-table :is(th, td):first-child {
+  @apply sticky left-0 z-[1] bg-card;
+  box-shadow: 1px 0 hsl(var(--border) / 0.6);
+}
+
+.record-table tr:hover td:first-child {
+  @apply bg-muted;
+}
+
+.record-table :is(td.font-mono, td.text-right) {
+  white-space: nowrap;
+}
+
+.record-table a:hover {
+  @apply text-primary underline-offset-2;
+}
+
+.record-detail {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 639px) {
+  .document-types, .document-types tbody {
+    display: block;
+  }
+
+  .document-types thead {
+    @apply sr-only;
+  }
+
+  .document-types tr {
+    @apply grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1 p-3;
+  }
+
+  .document-types td {
+    @apply p-0;
+    overflow-wrap: anywhere;
+  }
+
+  .document-types td:nth-child(3) {
+    @apply text-xs;
+  }
+
+  .document-types td:nth-child(even) {
+    @apply justify-self-end;
+  }
+
+  .record-detail .grid > * {
+    min-width: 0;
   }
 }
 

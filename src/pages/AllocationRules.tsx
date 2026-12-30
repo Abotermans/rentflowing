@@ -1,3 +1,9 @@
+import { formatPercent } from "@/lib/formatters";
+import { FormField } from "@/components/shared/FormField";
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState, useMemo } from "react";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
@@ -14,7 +20,7 @@ import { Dialog, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
 import { DeleteDialog } from "@/components/shared/DeleteDialog";
 import { EmptyState } from "@/components/shared/EmptyState";
-import { Scale, Plus, Search, Pencil, Trash2 } from "lucide-react";
+import { Scale, Pencil, LockKeyhole } from "lucide-react";
 import { AllocationRule, AllocationMethod, ALLOCATION_METHOD_LABELS, AllocationRuleUnitShare, MilliemeAllocationMode } from "@/types/costs";
 import { DEFAULT_MILLIEME_KEY, getUnitMillieme } from "@/types";
 import { useTableSort, sortRows } from "@/hooks/use-table-sort";
@@ -36,10 +42,10 @@ const emptyForm: FormData = {
 
 export default function AllocationRules() {
   const {
-    allocationRules, allocationRuleUnitShares, properties, units, leases, leaseUnitAssignments,
+    allocationRules, allocationRuleUnitShares, properties, units, leases, leaseUnitAssignments, costEntries,
     saveAllocationRuleWithSharesPersisted, deleteAllocationRule, getPropertyById,
   } = useAppData();
-  const { t } = useSettings();
+  const { t, locale: uiLocale } = useSettings();
   const canWrite = usePortfolioWriteAccess();
   const today = useLocalTodayISO();
   const { toast } = useToast();
@@ -50,6 +56,8 @@ export default function AllocationRules() {
   const [editing, setEditing] = useState<AllocationRule | null>(null);
   const [form, setForm] = useState<FormData>({ ...emptyForm });
   const [unitShares, setUnitSharesLocal] = useState<Record<string, number>>({});
+  const usedBy = editing ? costEntries.filter(entry => entry.allocationRuleId === editing.id).length : 0;
+  const locked = usedBy > 0;
 
   type RSortKey = "name" | "property" | "method" | "occupied" | "unavailable";
   const { sort, toggle } = useTableSort<RSortKey>();
@@ -85,6 +93,7 @@ export default function AllocationRules() {
     ? selectedProperty.milliemeKeys
     : [DEFAULT_MILLIEME_KEY];
   const milliemeBase = selectedProperty?.milliemeBase ?? 1000;
+  const absolute = form.milliemeAllocationMode === "absolute";
 
   const milliemePreview = useMemo(() => {
     if (form.method !== "millieme" || !form.propertyId) return null;
@@ -99,8 +108,10 @@ export default function AllocationRules() {
     const allUnitsSum = propertyUnits.reduce((s, u) => s + getUnitMillieme(u, key), 0);
     const zeroCount = rows.filter(r => r.share === 0).length;
     const excludedShares = allUnitsSum - includedSum;
-    return { key, rows, includedSum, allUnitsSum, zeroCount, excludedShares };
-  }, [form.method, form.propertyId, form.shareKey, form.applyOnlyToOccupiedUnits, form.includeUnavailableUnits, propertyUnits, leases, leaseUnitAssignments, today]);
+    const propertyOnly = (selectedProperty?.isPartiallyOwned ? allUnitsSum : milliemeBase) - includedSum;
+    return { key, rows, includedSum, allUnitsSum, zeroCount, excludedShares, propertyOnly };
+  }, [form.method, form.propertyId, form.shareKey, form.applyOnlyToOccupiedUnits, form.includeUnavailableUnits,
+    propertyUnits, leases, leaseUnitAssignments, today, selectedProperty, milliemeBase]);
 
   const totalPct = useMemo(() => {
     return Object.values(unitShares).reduce((sum, v) => sum + (v || 0), 0);
@@ -116,7 +127,7 @@ export default function AllocationRules() {
       toast({ title: t("common.validationError"), description: t("costs.totalMustBe100"), variant: "destructive" });
       return;
     }
-    if (form.method === "millieme") {
+    if (form.method === "millieme" && !locked) {
       const key = form.shareKey || DEFAULT_MILLIEME_KEY;
       if (!propertyKeys.includes(key)) {
         toast({ title: t("common.validationError"), description: t("costs.milliemeKeyMissing"), variant: "destructive" });
@@ -153,10 +164,7 @@ export default function AllocationRules() {
   };
 
   const filtered = allocationRules.filter(r => {
-    if (search) {
-      const s = search.toLowerCase();
-      if (!r.name.toLowerCase().includes(s)) return false;
-    }
+    if (!matchesRecord(search, r.name, getPropertyById(r.propertyId)?.name)) return false;
     return true;
   });
 
@@ -175,26 +183,20 @@ export default function AllocationRules() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("costs.allocationRules")}</h1>
-          <p className="page-description">{t("costs.allocationRulesSubtitle")}</p>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="h-9 min-w-[180px] max-w-[400px] pl-9 sm:w-auto" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-1" />{t("costs.addRule")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("costs.allocationRules")} description={t("costs.allocationRulesSubtitle")}
+        search={search} onSearch={setSearch}
+        action={t("costs.addRule")} onAdd={canWrite ? openAdd : undefined} />
 
       <Card>
         <CardContent className="p-0">
-          {filtered.length === 0 ? (
+          {!filtered.length && allocationRules.length > 0 ? (
+            <NoResults onReset={() => {
+              setSearch("");
+            }} />
+          ) : filtered.length === 0 ? (
             <EmptyState icon={Scale} title={t("costs.noRules")} description={t("costs.noRulesDesc")} />
           ) : (
-            <Table>
+            <RecordTable summary={["name", "method", "property", "occupied"]}>
               <TableHeader>
                 <TableRow>
                   <SortableTableHead sortKey="name" sort={sort} onSort={toggle}>{t("common.name")}</SortableTableHead>
@@ -217,7 +219,7 @@ export default function AllocationRules() {
                      <TableCell className="text-muted-foreground">{r.includeUnavailableUnits ? t("common.yes") : t("common.no")}</TableCell>
                       {canWrite && <TableCell>
                         <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(r)}>
+                          <Button variant="ghost" size="icon" aria-label={t("costs.editRule")} onClick={() => openEdit(r)}>
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           <DeleteDialog
@@ -232,7 +234,7 @@ export default function AllocationRules() {
                   );
                 })}
               </TableBody>
-            </Table>
+            </RecordTable>
           )}
           {filtered.length > 0 && (
             <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
@@ -247,9 +249,16 @@ export default function AllocationRules() {
             <DialogTitle>{editing ? t("costs.editRule") : t("costs.addRule")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              <Label>{t("table.property")} *</Label>
-              <Select value={form.propertyId} onValueChange={v => { setForm({ ...form, propertyId: v }); setUnitSharesLocal({}); }}>
+            {locked && <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <LockKeyhole className="size-4" />
+              {t("costs.entries")}: {usedBy}
+              <Button type="button" className="ml-auto" variant="outline" size="sm"
+                onClick={() => { setEditing(null); setForm({ ...form, name: "" }); }}>
+                {t("costs.addRule")}
+              </Button>
+            </div>}
+            <FormField label={t("table.property")} required>
+              <Select disabled={locked} value={form.propertyId} onValueChange={v => { setForm({ ...form, propertyId: v }); setUnitSharesLocal({}); }}>
                 <SelectTrigger><SelectValue placeholder={t("costs.selectProperty")} /></SelectTrigger>
                 <SelectContent>
                   {properties.filter(p => p.status === "active").map(p => (
@@ -257,14 +266,12 @@ export default function AllocationRules() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>{t("common.name")} *</Label>
+            </FormField>
+            <FormField label={t("common.name")} required>
               <Input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("costs.method")}</Label>
-              <Select value={form.method} onValueChange={v => setForm({ ...form, method: v as AllocationMethod })}>
+            </FormField>
+            <FormField label={t("costs.method")}>
+              <Select disabled={locked} value={form.method} onValueChange={v => setForm({ ...form, method: v as AllocationMethod })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {(Object.keys(ALLOCATION_METHOD_LABELS) as AllocationMethod[]).map(m => (
@@ -272,13 +279,14 @@ export default function AllocationRules() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
 
             {form.method === "millieme" && form.propertyId && (
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label>{t("costs.shareKey")}</Label>
                   <Select
+                    disabled={locked}
                     value={form.shareKey || DEFAULT_MILLIEME_KEY}
                     onValueChange={v => setForm({ ...form, shareKey: v })}
                   >
@@ -294,6 +302,7 @@ export default function AllocationRules() {
                 <div className="space-y-2">
                   <Label>{t("costs.milliemeAllocationMode")}</Label>
                   <Select
+                    disabled={locked}
                     value={form.milliemeAllocationMode ?? "normalized"}
                     onValueChange={v => setForm({ ...form, milliemeAllocationMode: v as MilliemeAllocationMode })}
                   >
@@ -311,17 +320,16 @@ export default function AllocationRules() {
             )}
 
             <div className="flex items-center gap-3">
-              <Switch checked={form.applyOnlyToOccupiedUnits} onCheckedChange={v => setForm({ ...form, applyOnlyToOccupiedUnits: v })} />
+              <Switch disabled={locked} checked={form.applyOnlyToOccupiedUnits} onCheckedChange={v => setForm({ ...form, applyOnlyToOccupiedUnits: v })} />
               <Label>{t("costs.occupiedOnly")}</Label>
             </div>
             <div className="flex items-center gap-3">
-              <Switch checked={form.includeUnavailableUnits} onCheckedChange={v => setForm({ ...form, includeUnavailableUnits: v })} />
+              <Switch disabled={locked} checked={form.includeUnavailableUnits} onCheckedChange={v => setForm({ ...form, includeUnavailableUnits: v })} />
               <Label>{t("costs.includeUnavailable")}</Label>
             </div>
-            <div className="space-y-2">
-              <Label>{t("common.notes")}</Label>
+            <FormField label={t("common.notes")}>
               <Textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} />
-            </div>
+            </FormField>
 
             {/* Manual percentage shares */}
             {form.method === "manual-percentage" && form.propertyId && (
@@ -337,8 +345,8 @@ export default function AllocationRules() {
                       <div key={u.id} className="flex items-center gap-3">
                         <span className="text-sm flex-1 truncate">{u.unitLabel} ({u.unitCode})</span>
                         <Input
-                          type="number" min={0} max={100} step={0.01}
-                          className="w-24 h-8 text-right"
+                          disabled={locked} type="number" min={0} max={100} step={0.01}
+                          className="w-24 text-right"
                           value={unitShares[u.id] ?? ""}
                           onChange={e => setUnitSharesLocal({ ...unitShares, [u.id]: parseFloat(e.target.value) || 0 })}
                           placeholder="%"
@@ -347,7 +355,7 @@ export default function AllocationRules() {
                       </div>
                     ))}
                     <div className={`text-sm font-medium ${Math.abs(totalPct - 100) > 0.01 ? "text-destructive" : "text-success"}`}>
-                      {t("common.total")}: {totalPct.toFixed(1)}% {Math.abs(totalPct - 100) > 0.01 && `— ${t("costs.totalMustBe100")}`}
+                      {t("common.total")}: {formatPercent(totalPct / 100, uiLocale)} {Math.abs(totalPct - 100) > 0.01 && `— ${t("costs.totalMustBe100")}`}
                     </div>
                   </>
                 )}
@@ -361,7 +369,7 @@ export default function AllocationRules() {
                 {form.applyOnlyToOccupiedUnits && (
                   <p className="text-xs text-muted-foreground">{t("costs.occupiedPreviewDate")}</p>
                 )}
-                {milliemePreview.rows.length === 0 ? (
+                {milliemePreview.rows.length === 0 && !absolute ? (
                   <p className="text-sm text-muted-foreground">{t("costs.noUnitsForProperty")}</p>
                 ) : (
                   <>
@@ -371,8 +379,7 @@ export default function AllocationRules() {
                           <TableRow>
                             <TableHead className="text-xs h-8">{t("common.name")}</TableHead>
                             <TableHead className="text-xs h-8 text-right">{t("units.millieme")}</TableHead>
-                            <TableHead className="text-xs h-8 text-right">{t("costs.normalizedShare")}</TableHead>
-                            <TableHead className="text-xs h-8 text-right">{t("costs.invoiceShare")}</TableHead>
+                            <TableHead className="text-xs h-8 text-right">{t(absolute ? "costs.invoiceShare" : "costs.normalizedShare")}</TableHead>
                           </TableRow>
                         </TableHeader>
                         <TableBody>
@@ -382,14 +389,20 @@ export default function AllocationRules() {
                               <TableCell className="py-1.5 text-xs text-right">{share || "—"}</TableCell>
                               <TableCell className="py-1.5 text-xs text-right text-muted-foreground">
                                 {milliemePreview.includedSum > 0 && share > 0
-                                  ? `${((share / milliemePreview.includedSum) * 100).toFixed(2)}%`
+                                  ? formatPercent(share / (absolute ? milliemeBase : milliemePreview.includedSum), uiLocale, 2)
                                   : "—"}
-                              </TableCell>
-                              <TableCell className="py-1.5 text-xs text-right text-muted-foreground">
-                                {share > 0 ? `${((share / milliemeBase) * 100).toFixed(2)}%` : "—"}
                               </TableCell>
                             </TableRow>
                           ))}
+                          {absolute && milliemePreview.propertyOnly > 0 && (
+                            <TableRow>
+                              <TableCell className="py-1.5 text-xs">{t("costs.propertyLevel")}</TableCell>
+                              <TableCell className="py-1.5 text-xs text-right">{milliemePreview.propertyOnly}</TableCell>
+                              <TableCell className="py-1.5 text-xs text-right">
+                                {formatPercent(milliemePreview.propertyOnly / milliemeBase, uiLocale, 2)}
+                              </TableCell>
+                            </TableRow>
+                          )}
                         </TableBody>
                       </Table>
                     </div>
@@ -397,7 +410,7 @@ export default function AllocationRules() {
                       <p className="text-foreground">
                         {t("costs.milliemeSum")}: <span className="font-medium">{milliemePreview.includedSum}</span> / {milliemeBase}
                       </p>
-                      {Math.abs(milliemePreview.includedSum - milliemeBase) > 1 && (
+                      {!absolute && Math.abs(milliemePreview.includedSum - milliemeBase) > 1 && (
                         <p className="text-warning">
                           {t("costs.milliemeBaseMismatch").replace("{sum}", String(milliemePreview.includedSum)).replace("{base}", String(milliemeBase))}
                         </p>
@@ -407,10 +420,10 @@ export default function AllocationRules() {
                           {t("costs.milliemeAbsolutePreview")
                             .replace("{sum}", String(milliemePreview.includedSum))
                             .replace("{base}", String(milliemeBase))
-                            .replace("{percent}", ((milliemePreview.includedSum / milliemeBase) * 100).toFixed(2))}
+                            .replace("{percent}", formatPercent(milliemePreview.includedSum / milliemeBase, uiLocale, 2))}
                         </p>
                       )}
-                      {milliemePreview.excludedShares > 0 && (
+                      {!absolute && milliemePreview.excludedShares > 0 && (
                         <p className="text-muted-foreground">
                           {t("costs.milliemeExcluded")
                             .replace("{count}", String(propertyUnits.length - milliemePreview.rows.length))

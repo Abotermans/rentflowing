@@ -10,6 +10,7 @@ import type { IntegrityState } from "./integrity/types.ts";
 import { validateAmendment } from "./integrity/amendmentIntegrity.ts";
 import { hasContractualCharges } from "./leasePricing.ts";
 import { localTodayISO } from "./calendarToday.ts";
+import { compareAmendments } from "./amendmentOrder.ts";
 
 const today = localTodayISO;
 
@@ -20,11 +21,7 @@ export function getLeaseAmendments(
 ): LeaseAmendment[] {
   return amendments
     .filter(a => a.leaseId === leaseId)
-    .slice()
-    .sort((x, y) => {
-      if (x.effectiveDate !== y.effectiveDate) return x.effectiveDate.localeCompare(y.effectiveDate);
-      return x.amendmentNumber - y.amendmentNumber;
-    });
+    .sort(compareAmendments);
 }
 
 /** Active amendments effective on `date` (status='active' AND effectiveDate ≤ date). */
@@ -54,10 +51,7 @@ export function getActiveAmendmentOn(
   const list = getActiveAmendmentsOn(leaseId, date, amendments);
   if (list.length === 0) return null;
   // Latest effectiveDate / amendmentNumber wins if the invariant is briefly violated.
-  return list.slice().sort((x, y) => {
-    if (x.effectiveDate !== y.effectiveDate) return y.effectiveDate.localeCompare(x.effectiveDate);
-    return y.amendmentNumber - x.amendmentNumber;
-  })[0];
+  return list[list.length - 1];
 }
 
 export function getAmendmentChanges(
@@ -128,7 +122,7 @@ export function getOriginalLeaseTerms(
     a => a.leaseId === leaseId && a.startDate <= lease.startDate,
   );
   const appliedChanges = getLeaseAmendments(leaseId, s.amendments)
-    .filter(a => a.status === "active" || a.status === "ended")
+    .filter(a => a.status === "active" || a.status === "ended" || a.status === "terminated")
     .flatMap(a => getAmendmentChanges(a.id, s.amendmentChanges));
   const firstOldValue = (fieldName: LeaseAmendmentChange["fieldName"]) =>
     appliedChanges.find(c => c.fieldName === fieldName)?.oldValue;
@@ -156,6 +150,10 @@ export function getOriginalLeaseTerms(
   const originalCoTenants = firstOldValue("coTenantIds");
   const originalTenantIds = firstOldValue("tenantIds");
   const originalBillingTenant = firstOldValue("billingTenantId");
+  // Older amendments only stored the list. The current payer may not have
+  // been on that list before the amendment.
+  const initialPayer = typeof originalBillingTenant === "string" ? originalBillingTenant
+    : typeof originalPrimaryTenant === "string" ? originalPrimaryTenant : lease.billingTenantId || lease.primaryTenantId;
   const originalIndexation = firstOldValue("indexationSettings") as Partial<EffectiveLeaseTerms> | undefined;
   return {
     leaseId,
@@ -182,7 +180,8 @@ export function getOriginalLeaseTerms(
     indexationRoundingMode: originalIndexation?.indexationRoundingMode ?? lease.indexationRoundingMode ?? "nearest-cent",
     indexationNotes: originalIndexation?.indexationNotes ?? lease.indexationNotes ?? "",
     tenantIds: Array.isArray(originalTenantIds) ? originalTenantIds as string[] : lease.tenantIds ?? [lease.primaryTenantId, ...lease.coTenantIds].filter(Boolean),
-    billingTenantId: typeof originalBillingTenant === "string" ? originalBillingTenant : lease.billingTenantId ?? lease.primaryTenantId,
+    billingTenantId: Array.isArray(originalTenantIds) && originalTenantIds.length && !originalTenantIds.includes(initialPayer)
+      ? String(originalTenantIds[0]) : initialPayer,
     primaryTenantId: typeof originalPrimaryTenant === "string" ? originalPrimaryTenant : lease.primaryTenantId,
     coTenantIds: Array.isArray(originalCoTenants) ? originalCoTenants as string[] : [...lease.coTenantIds],
     units: originalAssignments
@@ -239,7 +238,7 @@ export function getEffectiveLeaseTerms(
   let hasStructuralUnitChange = false;
   const datedUnitEndChanges: LeaseAmendmentChange[] = [];
   for (const am of getLeaseAmendments(leaseId, s.amendments).filter(a =>
-    (a.status === "active" || a.status === "ended") && a.effectiveDate <= date,
+    (a.status === "active" || a.status === "ended" || a.status === "terminated") && a.effectiveDate <= date,
   )) {
     const changes = getAmendmentChanges(am.id, s.amendmentChanges);
     const explicitRent = changes.some(c => c.fieldName === "baseMonthlyRentTotal");
@@ -318,6 +317,9 @@ export function getEffectiveLeaseTerms(
           break;
       }
     }
+    if (terms.tenantIds.length && !terms.tenantIds.includes(terms.billingTenantId)) {
+      terms.billingTenantId = terms.tenantIds[0];
+    }
     if (explicitRent) rentTotalSource = "explicit";
     else if (rentShareChange) rentTotalSource = "shares";
     if (explicitCharges) chargesTotalSource = "explicit";
@@ -339,7 +341,7 @@ export function getEffectiveLeaseTerms(
     .filter(a => a.leaseId === leaseId && a.startDate <= date && !!a.endDate);
   if (lastEndChange === "unit" && !hasStructuralUnitChange && datedUnitEndChanges.length > 0) {
     const allAppliedChanges = getLeaseAmendments(leaseId, s.amendments)
-      .filter(a => a.status === "active" || a.status === "ended")
+      .filter(a => a.status === "active" || a.status === "ended" || a.status === "terminated")
       .flatMap(a => getAmendmentChanges(a.id, s.amendmentChanges));
     const ends = originalUnitEndDates(lease, s, allAppliedChanges);
     for (const change of datedUnitEndChanges) {

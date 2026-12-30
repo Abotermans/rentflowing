@@ -29,7 +29,7 @@ describe("portfolio switcher creation", () => {
   });
 
   async function openCreateDialog() {
-    fireEvent.click(screen.getByRole("button", { name: "No portfolio" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch portfolio: No portfolio" }));
     fireEvent.click(await screen.findByRole("button", { name: "Create new portfolio" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Example" } });
   }
@@ -45,12 +45,13 @@ describe("portfolio switcher creation", () => {
     expect(screen.getByLabelText("Name")).toHaveValue("Example");
 
     fireEvent.click(screen.getByRole("button", { name: /^Create$/ }));
-    await waitFor(() => expect(mock.switchPortfolio).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mock.refresh).toHaveBeenCalledTimes(1));
     const first = mock.create.mock.calls[0][0] as { id: string; name: string; created_by: string };
     const second = mock.create.mock.calls[1][0] as typeof first;
     expect(second).toEqual(first);
     expect(first).toMatchObject({ name: "Example", created_by: "user-1" });
-    expect(mock.switchPortfolio).toHaveBeenCalledWith(first.id);
+    expect(mock.refresh).toHaveBeenCalledWith(first.id);
+    expect(mock.switchPortfolio).not.toHaveBeenCalled();
   });
 
   it("does not tell the user to retry creation when only list refresh failed", async () => {
@@ -71,7 +72,7 @@ describe("portfolio switcher creation", () => {
     mock.locale = "fr";
     mock.create.mockRejectedValue(new Error("Service indisponible"));
     render(<PortfolioSwitcher />);
-    fireEvent.click(screen.getByRole("button", { name: "Aucun portefeuille" }));
+    fireEvent.click(screen.getByRole("button", { name: `${getTranslation("fr", "portfolioSwitcher.switch")}: Aucun portefeuille` }));
     fireEvent.click(await screen.findByRole("button", { name: "Créer un portefeuille" }));
     expect(screen.getByText("Créer un portefeuille", { selector: "h2" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Nom"), { target: { value: "Exemple" } });

@@ -38,6 +38,26 @@ export function distributeMoneyByWeights(amount: number, weights: readonly numbe
   return cents.map(value => sign * value / 100);
 }
 
+// A largest-remainder split can take a cent away as a payment grows. First freeze
+// the billed cents, then allocate cumulative payments by highest averages.
+// The floor quotas skip all but fewer than one iteration per financed asset.
+export function splitPaidCents(bill: Map<string, number>, total: number, amount: number) {
+  if (amount === total) return bill;
+  const rows = [...bill].map(([id, value]) => {
+    const weight = BigInt(value);
+    return { id, weight, paid: (weight * BigInt(amount)) / BigInt(total) };
+  });
+  let rest = amount - rows.reduce((a, r) => a + Number(r.paid), 0);
+  while (rest-- > 0) {
+    const best = rows.reduce((a, b) => {
+      const diff = a.weight * (b.paid + 1n) - b.weight * (a.paid + 1n);
+      return diff > 0n || (diff === 0n && a.id < b.id) ? a : b;
+    });
+    best.paid++;
+  }
+  return new Map(rows.map((r) => [r.id, Number(r.paid)]));
+}
+
 export function sumMoneyByCurrency(items: readonly MoneyAmount[]): MoneyGroup[] {
   const map = new Map<string, { currencyCode: string; locale?: string; amount: Decimal }>();
   for (const item of items) {

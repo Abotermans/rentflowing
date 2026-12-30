@@ -5,6 +5,7 @@ import {
   type ServerAmendmentRows,
 } from "./serverAmendmentActivation.ts";
 import { isValidBusinessDate } from "./serverReceivableJob.ts";
+import { compareAmendments } from "./amendmentOrder.ts";
 
 export interface DueAmendmentStore {
   listDueAmendments: (businessDate: string) => Promise<DatabaseRow[]>;
@@ -18,6 +19,7 @@ export interface DueAmendmentJobResult {
   amendmentsExamined: number;
   activatedAmendments: number;
   incompleteAmendmentIds: string[];
+  blockedLeaseIds: string[];
 }
 
 export async function runDueAmendmentJob(
@@ -27,14 +29,12 @@ export async function runDueAmendmentJob(
 ): Promise<DueAmendmentJobResult> {
   if (!isValidBusinessDate(businessDate)) throw new Error("A valid business date is required.");
   const due = await store.listDueAmendments(businessDate);
-  due.sort((a, b) => {
-    const dateOrder = String(a.effective_date).localeCompare(String(b.effective_date));
-    if (dateOrder) return dateOrder;
-    const numberOrder = Number(a.amendment_number) - Number(b.amendment_number);
-    return numberOrder || String(a.id).localeCompare(String(b.id));
+  const orderKey = (row: DatabaseRow) => ({
+    effectiveDate: String(row.effective_date), amendmentNumber: Number(row.amendment_number), id: String(row.id),
   });
+  due.sort((a, b) => compareAmendments(orderKey(a), orderKey(b)));
   const result: DueAmendmentJobResult = {
-    amendmentsExamined: 0, activatedAmendments: 0, incompleteAmendmentIds: [],
+    amendmentsExamined: 0, activatedAmendments: 0, incompleteAmendmentIds: [], blockedLeaseIds: [],
   };
   const failedLeaseIds = new Set<string>();
   for (const amendment of due) {
@@ -77,5 +77,6 @@ export async function runDueAmendmentJob(
       console.error(`Scheduled amendment ${id} failed`, error);
     }
   }
+  result.blockedLeaseIds = [...failedLeaseIds];
   return result;
 }

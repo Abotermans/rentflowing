@@ -51,6 +51,37 @@ describe("scheduled document file cleanup", () => {
     expect(storage.remove).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { status: 400, message: "Object not found" },
+    { status: 400, code: "NoSuchKey", message: "The specified key does not exist" },
+    { message: "Legacy missing response", originalError: { status: 404 } },
+  ])("accepts SDK missing-object responses without retrying a deletion (%j)", async error => {
+    const storage = { exists: vi.fn().mockResolvedValue({ data: false, error }), remove: vi.fn() };
+    await expect(removeStorageFileIfPresent(storage, item.storage_path)).resolves.toBeUndefined();
+    expect(storage.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 400, message: "Invalid bucket name" },
+    { status: 403, message: "Object not found" },
+    { status: 500, code: "NoSuchKey", message: "Storage unavailable" },
+    { message: "Object not found" },
+  ])("does not acknowledge an ambiguous or forbidden Storage response (%j)", async error => {
+    const storage = { exists: vi.fn().mockResolvedValue({ data: false, error }), remove: vi.fn() };
+    await expect(removeStorageFileIfPresent(storage, item.storage_path)).rejects.toThrow(error.message);
+    expect(storage.remove).not.toHaveBeenCalled();
+  });
+
+  it("verifies a removed file using Storage's 400 missing-object response", async () => {
+    const storage = {
+      exists: vi.fn().mockResolvedValueOnce({ data: true, error: null })
+        .mockResolvedValueOnce({ data: false, error: { status: 400, message: "Object not found" } }),
+      remove: vi.fn().mockResolvedValue({ error: null }),
+    };
+    await expect(removeStorageFileIfPresent(storage, item.storage_path)).resolves.toBeUndefined();
+    expect(storage.remove).toHaveBeenCalledWith([item.storage_path]);
+  });
+
   it("deletes an existing file and surfaces a storage deletion failure", async () => {
     const storage = {
       exists: vi.fn()

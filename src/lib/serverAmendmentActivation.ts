@@ -102,7 +102,7 @@ export function toAmendmentActivationRpcArgs(
       ...toRow(item, portfolioId, "amendment"), expected_updated_at: expectedUpdatedAt,
     })),
     p_removed_receivables: plan.removedReceivables.map(item => ({ id: item.id, expected_updated_at: item.updatedAt })),
-    p_new_receivables: plan.freshReceivables.map(item => toRow(item, portfolioId)),
+    p_new_receivables: [...plan.catchUpReceivables, ...plan.freshReceivables].map(item => toRow(item, portfolioId)),
     p_tenants: plan.changedTenants.map(({ item, expectedUpdatedAt }) => ({
       id: item.id, status: item.status, expected_updated_at: expectedUpdatedAt,
     })),

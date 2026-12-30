@@ -56,7 +56,7 @@ describe("due receivable server job", () => {
     expect(data.insert).toHaveBeenCalledWith("portfolio-1", expect.arrayContaining([
       expect.objectContaining({ item_type: "rent", expected_amount: 1000, currency_code: "EUR" }),
       expect.objectContaining({ item_type: "charges", expected_amount: 100 }),
-    ]));
+    ]), { lease: expect.objectContaining({ id: "lease-1" }), businessDate: "2026-01-01" });
   });
 
   it("does not skip the last lease when an earlier processed lease leaves the result set", async () => {
@@ -179,7 +179,7 @@ describe("due receivable server job", () => {
     await runDueReceivableJob(data, "2026-01-06", undefined, () => "2026-01-05");
     expect(data.insert).toHaveBeenCalledWith("portfolio-1", expect.arrayContaining([
       expect.objectContaining({ due_date: "2026-01-05", status: "open" }),
-    ]));
+    ]), { lease: expect.objectContaining({ id: "lease-1" }), businessDate: "2026-01-05" });
   });
 
   it("does not advance London's next bill at Brussels midnight", async () => {
@@ -278,7 +278,7 @@ describe("due receivable server job", () => {
     expect(data.insert).toHaveBeenCalledWith("portfolio-1", expect.arrayContaining([
       expect.objectContaining({ item_type: "rent", unit_id: "unit-1" }),
       expect.objectContaining({ item_type: "charges", unit_id: "unit-1" }),
-    ]));
+    ]), { lease: expect.objectContaining({ id: "lease-1" }), businessDate: "2026-01-01" });
   });
 
   it("refuses a main unit linked to another property", async () => {
@@ -358,10 +358,39 @@ describe("due receivable server job", () => {
       });
       expect(data.insert).toHaveBeenCalledWith("portfolio-1", expect.arrayContaining([
         expect.objectContaining({ lease_id: "lease-2", unit_id: "unit-2" }),
-      ]));
+      ]), { lease: expect.objectContaining({ id: "lease-2" }), businessDate: "2026-01-01" });
       expect(errorLog).toHaveBeenCalledOnce();
     } finally {
       errorLog.mockRestore();
+    }
+  });
+
+  it("continues a healthy lease on the same page and a later portfolio after independent failures", async () => {
+    const data = store();
+    const [base] = await data.listLeases("portfolio-1", null, 50);
+    data.listPortfolios = async () => [{ id: "a", receivable_lead_days: -1 }, { id: "b" }, { id: "c" }];
+    data.listLeases = async portfolio => ["1", "2"].map(suffix => ({
+      ...base, id: portfolio + suffix, property_id: portfolio,
+    }));
+    data.listProperties = async ids => ids.map(id => ({ id, portfolio_id: id, currency_code: "EUR" }));
+    data.listAssignments = async ids => ids.map(id => ({ lease_id: id, unit_id: id, start_date: "2026-01-01" }));
+    data.listUnits = async ids => ids.map(id => ({ id, portfolio_id: id[0], property_id: id[0], unit_type: "apartment" }));
+    data.blockedLeaseIds = ["c1"];
+    const committed: unknown[] = [];
+    data.insert = async (_, rows, { lease }) => {
+      if (lease.id === "b1") throw new Error("Incompatible bill");
+      committed.push(lease.id);
+      return rows.length;
+    };
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await runDueReceivableJob(data, "2026-01-01")).toEqual({
+        leasesExamined: 4, rowsGenerated: 6, rowsInserted: 4,
+        incompleteLeaseIds: ["c1", "b1"], incompletePortfolioIds: ["a"],
+      });
+      expect(committed).toEqual(["b2", "c2"]);
+    } finally {
+      log.mockRestore();
     }
   });
 

@@ -97,7 +97,7 @@ describe("portfolio invitation acceptance", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Accept invitation" }));
 
-    await waitFor(() => expect(mock.switchPortfolio).toHaveBeenCalledWith("portfolio-1"));
+    await waitFor(() => expect(mock.refresh).toHaveBeenCalledWith("portfolio-1"));
     expect(mock.rpc).toHaveBeenCalledWith("accept_portfolio_invitation", { _token: "token-1" });
     expect(await screen.findByText("Portfolio home")).toBeInTheDocument();
   });
@@ -144,21 +144,27 @@ describe("portfolio invitation acceptance", () => {
       title: "Invitation accepted, but portfolio could not be loaded",
       description: "Portfolio list unavailable",
     })));
-    expect(mock.switchPortfolio).toHaveBeenCalledWith("portfolio-1");
-    expect(screen.getByText("Portfolio home")).toBeInTheDocument();
+    expect(mock.refresh).toHaveBeenCalledWith("portfolio-1");
+    expect(mock.switchPortfolio).not.toHaveBeenCalled();
+    expect(screen.queryByText("Portfolio home")).not.toBeInTheDocument();
+    mock.refresh.mockResolvedValue(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Portfolio home")).toBeInTheDocument();
+    expect(mock.rpc).toHaveBeenCalledTimes(2);
   });
 
   it("recovers an accepted invitation after the RPC response is lost", async () => {
     mock.useAuth.mockReturnValue({ user: { id: "user-1", email: invite.email } });
-    mock.rpc.mockImplementation(async (name: string) => name === "get_portfolio_invitation"
-      ? { data: [invite], error: null }
-      : Promise.reject(new Error("Connection lost")));
-    mock.membership.mockResolvedValue({ data: { portfolio_id: "portfolio-1" }, error: null });
+    mock.rpc.mockResolvedValueOnce({ data: [invite], error: null })
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce({ data: [{ ...invite, accepted_at: "2026-01-01" }], error: null });
+    mock.membership.mockResolvedValue({ data: { portfolio_id: "portfolio-1", role: "editor" }, error: null });
     renderInvite();
 
     fireEvent.click(await screen.findByRole("button", { name: "Accept invitation" }));
 
-    await waitFor(() => expect(mock.switchPortfolio).toHaveBeenCalledWith("portfolio-1"));
+    await waitFor(() => expect(mock.refresh).toHaveBeenCalledWith("portfolio-1"));
+    expect(mock.rpc).toHaveBeenLastCalledWith("get_portfolio_invitation", { _token: "token-1" });
     expect(mock.membership).toHaveBeenCalledTimes(1);
     expect(mock.from).toHaveBeenCalledWith("portfolio_members");
     expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Joined portfolio" }));
@@ -185,7 +191,7 @@ describe("portfolio invitation acceptance", () => {
     mock.useAuth.mockReturnValue({ user: { id: "user-1", email: invite.email } });
     mock.rpc.mockImplementation(async (name: string) => name === "get_portfolio_invitation"
       ? { data: [invite], error: null }
-      : { data: null, error: { message: "Connection lost" } });
+      : { data: null, status: 0, error: { message: "Connection lost", code: "" } });
     mock.membership.mockResolvedValue({ data: null, error: { message: "Membership unavailable" } });
     renderInvite();
 
@@ -225,7 +231,41 @@ describe("portfolio invitation acceptance", () => {
     await waitFor(() => expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({
       title: "Failed to join", description: "Transaction rolled back",
     })));
-    expect(mock.membership).toHaveBeenCalledTimes(1);
+    expect(mock.membership).not.toHaveBeenCalled();
     expect(mock.switchPortfolio).not.toHaveBeenCalled();
+  });
+
+  it("never uses existing membership to override a 23505 rejection", async () => {
+    mock.useAuth.mockReturnValue({ user: { id: "user-1", email: invite.email } });
+    mock.rpc.mockResolvedValueOnce({ data: [invite] })
+      .mockResolvedValueOnce({ data: null, error: { code: "23505", message: "Already a member" } });
+    mock.membership.mockResolvedValue({ data: { portfolio_id: invite.portfolio_id, role: "viewer" } });
+    renderInvite();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept invitation" }));
+    await waitFor(() => expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Failed to join", description: "Already a member",
+    })));
+    expect(mock.membership).not.toHaveBeenCalled();
+    expect(mock.refresh).not.toHaveBeenCalled();
+    expect(screen.queryByText("Portfolio home")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["pending invitation", { accepted_at: null }, "editor"],
+    ["different invitation", { id: "other" }, "editor"],
+    ["different portfolio", { portfolio_id: "other" }, "editor"],
+    ["different invited role", { role: "viewer" }, "editor"],
+    ["wrong membership role", {}, "viewer"],
+  ])("does not infer success after a lost response: %s", async (_, overrides, role) => {
+    mock.useAuth.mockReturnValue({ user: { id: "user-1", email: invite.email } });
+    mock.rpc.mockResolvedValueOnce({ data: [invite] })
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockResolvedValueOnce({ data: [{ ...invite, accepted_at: "2026-01-01", ...overrides }] });
+    mock.membership.mockResolvedValue({ data: { portfolio_id: invite.portfolio_id, role } });
+    renderInvite();
+    fireEvent.click(await screen.findByRole("button", { name: "Accept invitation" }));
+    await waitFor(() => expect(mock.toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Failed to join" })));
+    expect(mock.refresh).not.toHaveBeenCalled();
+    expect(screen.queryByText("Portfolio home")).not.toBeInTheDocument();
   });
 });

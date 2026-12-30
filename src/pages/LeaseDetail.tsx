@@ -1,7 +1,10 @@
+import { SectionHeader } from "@/components/shared/SectionHeader";
+import { FormField } from "@/components/shared/FormField";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useBusinessNow } from "@/hooks/use-business-now";
 import { LeaseEditDialog } from "@/components/leases/LeaseEditDialog";
+import { LeaseEndingSoonBanner, LeaseMoveOutOverdueBanner } from "@/components/leases/LeaseOccupancyReminders";
 import { cn } from "@/lib/utils";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { useAppData } from "@/context/AppContext";
@@ -20,6 +23,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Checkbox } from "@/components/ui/checkbox";
 import { StatusBadge } from "@/components/shared/StatusBadge";
+import { GUARANTEE_DISPLAY } from "@/lib/guaranteeStatus";
 import { DateInput } from "@/components/shared/DateInput";
 import { Progress } from "@/components/ui/progress";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -30,12 +34,15 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import type { LucideIcon } from "lucide-react";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { DeleteDialog } from "@/components/shared/DeleteDialog";
-import { computeCycles, getCurrentCycle, getNextCycle, getCyclePaidAmount, getRentFormulaSegmentStart } from "@/lib/leaseCycles";
-import { getLeaseClosureReceivablesToReview, getOpenEndedReceivableThroughDate } from "@/lib/leaseReceivables";
-import { getTenantFullName, isAncillaryUnitType, type Lease, type GuaranteeType, type Guarantee, type ReturnStatus, type MoveInChecklist, type MoveOutChecklist, type LeaseEndReason, type LeaseKeyItem, getLeaseStatus, getMoveInStatus, getMoveOutStatus, computeGuaranteeStatus, type GuaranteeStatus } from "@/types";
+import { advanceBillingView, displayedMonthlyPricing, displayedMonthlyRent } from "@/lib/leaseBillingDisplay";
+import { hasContractualCharges } from "@/lib/leasePricing";
+import { getLeaseClosureReceivablesToReview } from "@/lib/leaseReceivables";
+import { LeaseClosureWarnings } from "@/components/leases/LeaseClosureWarnings";
+import { getTenantFullName, isAncillaryUnitType, type Lease, type GuaranteeType, type Guarantee, type ReturnStatus, type MoveInChecklist, type MoveOutChecklist, type LeaseEndReason, type LeaseKeyItem, getLeaseStatus, getMoveInStatus, getMoveOutStatus, computeGuaranteeStatus } from "@/types";
 import { getItemTypeLabel, getSourceTypeLabel, getAllocationTypeLabel, isReceivableOutstanding } from "@/types/receivables";
 import type { CashReceiptSourceType } from "@/types/receivables";
-import { formatDate, formatCurrency, formatPeriodMonth, formatNumber } from "@/lib/formatters";
+import { useReceiptSubmission } from "@/components/payments/useReceiptSubmission";
+import { formatDate, formatTimestampDate, formatCurrency, formatPeriodMonth, formatNumber } from "@/lib/formatters";
 import { sumMoneyByCurrency, formatMoneyGroups } from "@/lib/money";
 import { useToast } from "@/hooks/use-toast";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
@@ -103,14 +110,6 @@ const formatMeterConsumption = (start: string | null | undefined, end: string | 
   return consumption >= 0 ? formatNumber(consumption, { unit }) : "—";
 };
 
-const GUARANTEE_DISPLAY: Record<GuaranteeStatus, { icon: LucideIcon; labelKey: TranslationKey; className: string }> = {
-  active:               { icon: CheckCircle2,  labelKey: "guarantee.deposited",         className: "text-success" },
-  released:             { icon: Undo2,         labelKey: "guarantee.released",          className: "text-muted-foreground" },
-  pending:              { icon: Clock,         labelKey: "guarantee.waiting",           className: "text-warning" },
-  incomplete:           { icon: Clock,         labelKey: "guarantee.waiting",           className: "text-warning" },
-  "partially-retained": { icon: AlertTriangle, labelKey: "guarantee.partiallyRetained", className: "text-warning" },
-};
-
 const MOVE_STATUS_DISPLAY: Record<"not-scheduled" | "scheduled" | "completed", { icon: LucideIcon; labelKey: TranslationKey; className: string }> = {
   "not-scheduled": { icon: AlertTriangle, labelKey: "status.notScheduled", className: "text-muted-foreground" },
   scheduled:       { icon: Clock,         labelKey: "status.scheduled",    className: "text-warning" },
@@ -144,7 +143,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     createCashReceiptPersisted, getTenantUnappliedCredit,
     getLeaseAssignments,
     updateLeaseWithAssignmentsPersisted,
-    retryLoad,
+    refreshLease,
   } = useAppData();
   const { toast } = useToast();
   const { t } = useSettings();
@@ -195,6 +194,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
 
   // Cash receipt form
   const [receiptSheetOpen, setReceiptSheetOpen] = useState(false);
+  const receiptSubmission = useReceiptSubmission(receiptSheetOpen);
   const [formDate, setFormDate] = useState(() => propertyBusinessDateISO(
     properties.find(property => property.id === lease.propertyId),
   ));
@@ -238,6 +238,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   const [endNotesInput, setEndNotesInput] = useState("");
   const [endFreeUnit, setEndFreeUnit] = useState(true);
   const [closingLease, setClosingLease] = useState(false);
+  const [closureSnapshot, setClosureSnapshot] = useState<Lease | null>(null);
 
   const [termDialogOpen, setTermDialogOpen] = useState(false);
   const [termDateInput, setTermDateInput] = useState("");
@@ -275,6 +276,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   const [returnSheetOpen, setReturnSheetOpen] = useState(false);
   const [retStatus, setRetStatus] = useState<ReturnStatus>("pending");
   const [retNotes, setRetNotes] = useState("");
+  const [returnSaving, setReturnSaving] = useState(false);
 
   // Payer accounts dialog
   const [payerDialogOpen, setPayerDialogOpen] = useState(false);
@@ -310,7 +312,6 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   const effEndDate = effectiveTerms?.endDate ?? lease.endDate;
   const effDeposit = effectiveTerms?.depositAmount ?? lease.depositOrGuaranteeAmount;
   const effNotice = effectiveTerms?.noticePeriodText ?? lease.noticePeriodText;
-  const totalMonthly = effRent + effCharges;
   // Find the latest active amendment that touched each field for the "(amendment n°X)" suffix.
   const activeAms = getLeaseAmendments(lease.id, integrityState.amendments)
     .filter(a => a.status === "active" && a.effectiveDate <= todayIso);
@@ -331,36 +332,17 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     : null;
   const receivables = getReceivableItemsByLease(lease.id).sort((a, b) => b.dueDate.localeCompare(a.dueDate));
   const closureAllocationIds = new Set(allocations.map(allocation => allocation.receivableItemId));
-  const closureReceivablesWarning = (endDate: string, context: "closure" | "moveOut" = "closure") => {
-    if (!endDate) return null;
-    const review = getLeaseClosureReceivablesToReview(receivables, lease.id, endDate, closureAllocationIds);
-    if (!review.crossingCycles.length && !review.unknownCycleEnds.length && !review.protectedFuture.length) return null;
-    const warningPrefix = context === "moveOut" ? "lease.moveOut" : "lease.closure";
-    return (
-      <div role="alert" className="flex gap-2 rounded-md border border-warning/30 bg-warning/5 p-3 text-sm">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-        <div className="space-y-1">
-          {review.crossingCycles.length > 0 && (
-            <p>{t(`${warningPrefix}.crossingCycleWarning`).replace("{count}", String(review.crossingCycles.length))}</p>
-          )}
-          {review.unknownCycleEnds.length > 0 && (
-            <p>{t(`${warningPrefix}.unknownCycleEndWarning`).replace("{count}", String(review.unknownCycleEnds.length))}</p>
-          )}
-          {review.protectedFuture.length > 0 && (
-            <p>{t(`${warningPrefix}.protectedFutureWarning`).replace("{count}", String(review.protectedFuture.length))}</p>
-          )}
-        </div>
-      </div>
-    );
-  };
   const isAdvanceBilling = (lease.rentFormula || 1) > 1;
-  const formulaSegmentStart = getRentFormulaSegmentStart(lease, todayIso, integrityState.amendments, integrityState.amendmentChanges);
-  const cycleDisplayEnd = effEndDate || getOpenEndedReceivableThroughDate(
-    todayIso, lease.rentFormula, formulaSegmentStart, Math.max(31, Number(lease.rentFormula || 1) * 31),
-  );
-  const cycles = isAdvanceBilling ? computeCycles({ rentFormula: lease.rentFormula, startDate: formulaSegmentStart, endDate: cycleDisplayEnd, monthlyRent: effRent, monthlyCharges: effCharges }) : [];
-  const currentCycle = isAdvanceBilling ? getCurrentCycle(cycles, todayIso) : null;
-  const nextCycle = isAdvanceBilling ? getNextCycle(cycles, todayIso) : null;
+  const billing = isAdvanceBilling ? advanceBillingView(lease, receivables, todayIso, {
+    assignments: getLeaseAssignments(lease.id), units, amendments: integrityState.amendments,
+    amendmentChanges: integrityState.amendmentChanges,
+  }) : null;
+  const cycles = billing?.cycles ?? [];
+  const hasCycleCredits = cycles.some(c => c.credited > 0);
+  const currentCycle = billing?.current;
+  const nextCycle = billing?.next;
+  const cycleAmount = (amount: number | null) =>
+    amount === null ? t("advanceCycle.unknown") : formatCurrency(amount, currency, locale);
   const [cyclesOpen, setCyclesOpen] = useState(false);
   const receipts = getCashReceiptsByLease(lease.id).sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
   const unappliedCredit = tenant ? getTenantUnappliedCredit(tenant.id, currency, lease.id) : 0;
@@ -380,8 +362,10 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
 
   const handleDocumentsChanged = useCallback(() => {
     void refreshDocCounts();
-    void retryLoad();
-  }, [refreshDocCounts, retryLoad]);
+    void refreshLease(lease.id).catch(() => {
+      toast({ title: t("common.validationError"), description: t("lease.documentRefreshFailed"), variant: "destructive" });
+    });
+  }, [refreshDocCounts, refreshLease, lease.id, toast, t]);
 
   useEffect(() => { void refreshDocCounts(); }, [refreshDocCounts, documentsOpen]);
 
@@ -401,7 +385,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       return;
     }
     try {
-      await createCashReceiptPersisted({
+      const saved = await receiptSubmission.submit(submission => createCashReceiptPersisted({
+      ...submission,
       tenantId: lease.primaryTenantId,
       leaseId: lease.id,
       propertyId: lease.propertyId,
@@ -419,11 +404,12 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       unmatchedAmount: amt,
       notes: formNotes,
       importBatchId: null, rawBankTransactionId: null,
-      }, formAutoAllocate);
+      }, formAutoAllocate));
+      if (!saved) return;
       setReceiptSheetOpen(false);
       setFormAmount(""); setFormRef(""); setFormNotes("");
     } catch (error) {
-      toast({ title: "Receipt could not be saved", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+      toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : undefined, variant: "destructive" });
     }
   };
 
@@ -441,22 +427,21 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     setGuaranteeSheetOpen(true);
   };
 
+  const releaseDateError = (received: string, released: string) => validateDateOrder([
+    { earlier: received, later: released, message: t("validation.dates.releasedBeforeReceived") },
+    { earlier: released, later: todayIso, message: t("validation.dates.futureRelease") },
+  ]).join(" ");
+
   const handleSaveGuarantee = async () => {
     if (!canWrite || gSaving) return;
     const errors = validateGuaranteeInput({ expectedAmount: gExpected, receivedAmount: gReceived, retentionAmount: gRetention, releaseDate: gReleaseDate });
     setGErrors(errors);
-    if (Object.keys(errors).length > 0) return;
+    const releaseError = releaseDateError(gReceivedDate, gReleaseDate);
+    setGReleaseDateError(releaseError);
+    if (Object.keys(errors).length > 0 || releaseError) return;
     const expected = parseNonNegativeMoney(gExpected) ?? 0;
     const received = parseNonNegativeMoney(gReceived) ?? 0;
     const retention = gRetention.trim() ? parseNonNegativeMoney(gRetention) : null;
-    const dateErrors = validateDateOrder([
-      { earlier: gReceivedDate, later: gReleaseDate, message: t("validation.dates.releasedBeforeReceived") },
-    ]);
-    if (dateErrors.length > 0) {
-      setGReleaseDateError(dateErrors.join(" "));
-      return;
-    }
-    setGReleaseDateError("");
     const status = computeGuaranteeStatus({ expectedAmount: expected, receivedAmount: received, releaseDate: gReleaseDate || null, retentionAmount: retention });
     setGSaving(true);
     try {
@@ -567,7 +552,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     const newEnd = nNewEnd || null;
     // Snapshot the pre-notice end date only the first time, so successive
     // edits to the notice keep the original end date for restore-on-cancel.
-    const snapshot = lease.preNoticeEndDate ?? (lease.noticeGiven ? lease.preNoticeEndDate ?? null : lease.endDate);
+    const snapshot = lease.noticeGiven ? lease.preNoticeEndDate : lease.endDate;
     const updatedLease = {
       ...lease,
       noticeGiven: true,
@@ -575,7 +560,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       intendedMoveOutDate: newEnd,
       terminationReason: nReason || null,
       endDate: newEnd ?? lease.endDate,
-      preNoticeEndDate: snapshot,
+      preNoticeEndDate: snapshot || null,
+      ...(!lease.noticeGiven ? { preNoticeOpenEnded: !lease.endDate } : {}),
       ...(lease.moveOutActualDate ? {} : { moveOutScheduledDate: newEnd }),
     };
     try {
@@ -712,18 +698,43 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   };
 
   const handleCancelSignature = async () => {
+    if (!canWrite || !["signed", "pending-signature"].includes(lease.lifecycleStage)) return;
+    if (lease.lifecycleStage === "signed" && lease.startDate <= todayIso) {
+      toast({ title: t("lease.cancelSignature"), description: t("documents.signatureLocked"), variant: "destructive" });
+      return;
+    }
+    if (leaseDocuments.some(doc => doc.lease_id === lease.id && doc.document_type === "initial-contract" && doc.status === "signed")) {
+      toast({ title: t("lease.cancelSignature"), description: t("documents.signedContract") });
+      openDocumentsForLease();
+      return;
+    }
     const toStage = lease.lifecycleStage === "signed" ? "pending-signature" : "draft";
     try {
       await updateLeasePersisted({ ...lease, lifecycleStage: toStage, signedDate: null }, "signature-canceled");
     } catch (error) {
-      toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+      const code = error && typeof error === "object" && "code" in error ? error.code : null;
+      const description = code === "P0501" ? t("documents.protectedBills")
+        : code === "P0502" ? t("documents.signatureLocked")
+        : code === "P0503" ? t("documents.appliedFormula")
+        : code === "P0504" ? t("documents.signedContract")
+        : error instanceof Error ? error.message : t("documents.signatureUnconfirmed");
+      toast({ title: t("settings.saveFailed"), description, variant: "destructive" });
+      if (code === "P0504") openDocumentsForLease();
       return;
     }
     toast({ title: t("lease.toastCanceledSignature") });
   };
 
+  const closureDateError = (date: string) => {
+    if (!date) return null;
+    if (lease.moveInActualDate && date < lease.moveInActualDate) return t("validation.dates.moveOutBeforeMoveIn");
+    if (date < lease.startDate) return t("lease.endDateBeforeStart");
+    if (date > todayIso) return t("lease.closure.futureDate");
+    return null;
+  };
   const openEndDialog = () => {
-    const proposedDate = lease.moveOutActualDate ?? lease.intendedMoveOutDate ?? lease.endDate ?? today;
+    setClosureSnapshot(lease);
+    const proposedDate = lease.moveOutActualDate || lease.intendedMoveOutDate || lease.endDate || todayIso;
     setEndDateInput(proposedDate > todayIso ? todayIso : proposedDate);
     setEndReasonInput(lease.noticeGiven ? "notice-completed" : "natural-expiry");
     setEndNotesInput("");
@@ -736,14 +747,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       toast({ title: t("common.validationError"), description: t("lease.endDialog.endDate"), variant: "destructive" });
       return false;
     }
-    if (endDateInput < lease.startDate) {
-      toast({ title: t("common.validationError"), description: t("lease.endDateBeforeStart"), variant: "destructive" });
-      return false;
-    }
-    if (endDateInput > todayIso) {
-      toast({ title: t("common.validationError"), description: t("lease.closure.futureDate"), variant: "destructive" });
-      return false;
-    }
+    if (closureSnapshot?.id !== lease.id || closureDateError(endDateInput)) return false;
     const protectedFuture = getLeaseClosureReceivablesToReview(
       receivables, lease.id, endDateInput, closureAllocationIds,
     ).protectedFuture;
@@ -764,7 +768,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       return false;
     }
     const updatedLease = {
-      ...lease,
+      ...closureSnapshot,
       lifecycleStage: "ended" as const,
       endDate: endDateInput,
       endReason: endReasonInput,
@@ -798,6 +802,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   const handleMarkEnded = () => openEndDialog();
 
   const openTermDialog = () => {
+    setClosureSnapshot(lease);
     setTermDateInput(todayIso);
     setTermReasonInput("");
     setTermNotesInput("");
@@ -814,14 +819,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       toast({ title: t("common.validationError"), description: t("lease.terminateDialog.endDate"), variant: "destructive" });
       return false;
     }
-    if (termDateInput < lease.startDate) {
-      toast({ title: t("common.validationError"), description: t("lease.endDateBeforeStart"), variant: "destructive" });
-      return false;
-    }
-    if (termDateInput > todayIso) {
-      toast({ title: t("common.validationError"), description: t("lease.closure.futureDate"), variant: "destructive" });
-      return false;
-    }
+    if (closureSnapshot?.id !== lease.id || closureDateError(termDateInput)) return false;
     const protectedFuture = getLeaseClosureReceivablesToReview(
       receivables, lease.id, termDateInput, closureAllocationIds,
     ).protectedFuture;
@@ -842,7 +840,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       return false;
     }
     const updatedLease = {
-      ...lease,
+      ...closureSnapshot,
       lifecycleStage: "terminated" as const,
       endDate: termDateInput,
       terminationReason: termReasonInput,
@@ -915,7 +913,9 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     cancelNoticeSavingRef.current = true;
     setCancelNoticeSaving(true);
     const clearScheduled = !lease.moveOutActualDate;
-    const restoreEnd = lease.preNoticeEndDate ?? lease.endDate;
+    // A missing snapshot on an older notice is not evidence of an open-ended lease.
+    const wasOpen = "preNoticeOpenEnded" in lease && lease.preNoticeOpenEnded === true;
+    const restoreEnd = wasOpen ? "" : lease.preNoticeEndDate ?? lease.endDate;
     const updatedLease = {
       ...lease,
       noticeGiven: false,
@@ -924,6 +924,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       terminationReason: null,
       endDate: restoreEnd,
       preNoticeEndDate: null,
+      preNoticeOpenEnded: null,
       ...(clearScheduled ? { moveOutScheduledDate: null } : {}),
     };
     try {
@@ -970,20 +971,24 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     setMiActualDate(lease.moveInActualDate ?? (mode === "complete" ? today : ""));
     setMoveInSheetOpen(true);
   };
+  const closedLease = lease.lifecycleStage === "ended" || lease.lifecycleStage === "terminated";
+  const departureBoundary = lease.moveOutActualDate || (closedLease ? lease.endDate : null);
+  const moveInError = validateDateOrder([
+    { earlier: miScheduled || lease.moveInScheduledDate, later: miActualDate, message: t("validation.dates.moveInActualBeforeScheduled") },
+    { earlier: miActualDate, later: departureBoundary, message: t("validation.dates.moveOutBeforeMoveIn") },
+  ]).join(" ");
+  const scheduledMoveInError = validateDateOrder([
+    { earlier: miScheduled, later: lease.moveInActualDate, message: t("validation.dates.moveInActualBeforeScheduled") },
+    { earlier: miScheduled, later: departureBoundary, message: t("validation.dates.moveOutBeforeMoveIn") },
+  ]).join(" ");
   const handleScheduleMoveIn = async () => {
+    if (scheduledMoveInError) return;
     if (!await saveLeaseEdit({ ...lease, moveInScheduledDate: miScheduled || null, moveInMeterReading: miMeter || null, moveInWaterMeterReading: miWaterMeter || null, keyHandoverCount: parseInt(miKeys) || 0 })) return;
     toast({ title: t("leaseToast.moveInScheduled") });
     setMoveInSheetOpen(false);
   };
   const handleConfirmMoveIn = async () => {
-    if (!miActualDate) return;
-    const dateErrors = validateDateOrder([
-      { earlier: miScheduled || lease.moveInScheduledDate, later: miActualDate, message: t("validation.dates.moveInActualBeforeScheduled") },
-    ]);
-    if (dateErrors.length > 0) {
-      toast({ title: t("validation.dates.title"), description: dateErrors.join(" "), variant: "destructive" });
-      return;
-    }
+    if (!miActualDate || moveInError) return;
     if (!await saveLeaseEdit({
       ...lease,
       moveInActualDate: miActualDate,
@@ -1047,11 +1052,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     const nextChecklist = { ...lease.moveInChecklist, [key]: nextValue };
     // If unchecking while move-in was completed, revert status to "scheduled"
     // by clearing the actual move-in date.
-    const shouldRevert = !nextValue && !!lease.moveInActualDate;
+    const shouldRevert = !closedLease && !nextValue && !!lease.moveInActualDate;
     await saveLeaseEdit({
       ...lease,
       moveInChecklist: nextChecklist,
-      ...(shouldRevert ? { moveInActualDate: "" } : {}),
+      ...(shouldRevert ? { moveInActualDate: null } : {}),
     });
   };
   const toggleMoveOutChecklist = async (key: keyof MoveOutChecklist) => {
@@ -1059,19 +1064,29 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
     const nextChecklist = { ...lease.moveOutChecklist, [key]: nextValue };
     // If unchecking while move-out was completed, revert status to "scheduled"
     // by clearing the actual move-out date.
-    const shouldRevert = !nextValue && !!lease.moveOutActualDate;
+    const shouldRevert = !closedLease && !nextValue && !!lease.moveOutActualDate;
     await saveLeaseEdit({
       ...lease,
       moveOutChecklist: nextChecklist,
-      ...(shouldRevert ? { moveOutActualDate: "" } : {}),
+      ...(shouldRevert ? { moveOutActualDate: null } : {}),
     });
   };
 
-  const openReturnForm = () => { setRetStatus(lease.returnStatus || "pending"); setRetNotes(lease.returnNotes); setReturnSheetOpen(true); };
+  const openReturnForm = () => {
+    setRetStatus(lease.returnStatus || "pending");
+    setRetNotes(lease.returnNotes ?? "");
+    setReturnSheetOpen(true);
+  };
   const handleSaveReturn = async () => {
-    if (!await saveLeaseEdit({ ...lease, returnStatus: retStatus, returnNotes: retNotes })) return;
-    toast({ title: t("leaseToast.returnStatusUpdated") });
-    setReturnSheetOpen(false);
+    if (!canWrite || !showOccupancyOps || returnSaving) return;
+    setReturnSaving(true);
+    try {
+      if (!await saveLeaseEdit({ ...lease, returnStatus: retStatus, returnNotes: retNotes })) return;
+      toast({ title: t("leaseToast.returnStatusUpdated") });
+      setReturnSheetOpen(false);
+    } finally {
+      setReturnSaving(false);
+    }
   };
   const handleUpdateKeys = async (keyHandover: number, keyReturn: number) => { await saveLeaseEdit({ ...lease, keyHandoverCount: keyHandover, keyReturnCount: keyReturn }); };
   const updateKeyItems = async (items: LeaseKeyItem[]) => saveLeaseEdit({ ...lease, keys: items });
@@ -1136,15 +1151,12 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
   const moveOutComplete = Object.values(lease.moveOutChecklist).every(Boolean);
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/leases"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.leases")}</Link>
-        </Button>
         <div className="flex flex-col items-start gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-3">
-              <h1 className="text-2xl font-bold text-foreground">{lease.leaseReference}</h1>
+              <h1 className="page-title [overflow-wrap:anywhere]">{lease.leaseReference}</h1>
               <StatusBadge status={lifecycle} />
               <button className="text-sm text-primary hover:underline flex items-center" onClick={openDocumentsForLease}>
                 <FileText className="h-4 w-4 mr-1.5" />{t("documents.title")}
@@ -1154,35 +1166,35 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {canWrite && lease.lifecycleStage === "draft" && (
-              <Button variant="outline" size="sm" className="h-9" onClick={() => setEditDialogOpen(true)}>
+              <Button variant="outline" size="sm" onClick={() => setEditDialogOpen(true)}>
                 <Pencil className="h-4 w-4 mr-1" />{t("action.edit")}
               </Button>
             )}
             {canWrite && lease.lifecycleStage === "draft" && (() => {
               const check = canSendForSignature(lease.id, integrityState);
               return (
-                <Button onClick={() => handleSendForSignature()} size="sm" className="h-9" disabled={!check.allowed}>
+                <Button onClick={() => handleSendForSignature()} size="sm" disabled={!check.allowed}>
                   <FileSignature className="h-4 w-4 mr-1" />{t("lease.sendForSignature")}
                 </Button>
               );
             })()}
             {canWrite && lease.lifecycleStage === "pending-signature" && (
-              <Button onClick={() => openMarkSignedDialog()} size="sm" className="h-9">
+              <Button onClick={() => openMarkSignedDialog()} size="sm">
                 <CheckCircle2 className="h-4 w-4 mr-1" />{t("lease.markSigned")}
               </Button>
             )}
             {canWrite && lease.lifecycleStage !== "draft" && lease.lifecycleStage !== "pending-signature" && (
-              <Button onClick={() => setReceiptSheetOpen(true)} size="sm" className="h-9"><Plus className="h-4 w-4 mr-1" />{t("lease.recordCashReceipt")}</Button>
+              <Button onClick={() => setReceiptSheetOpen(true)} size="sm"><Plus className="h-4 w-4 mr-1" />{t("lease.recordCashReceipt")}</Button>
             )}
             {canWrite && (lease.lifecycleStage === "active" || lease.lifecycleStage === "signed") && !lease.noticeGiven && (
-              <Button variant="outline" size="sm" className="h-9" onClick={openNoticeForm}>
+              <Button variant="outline" size="sm" onClick={openNoticeForm}>
                 <Bell className="h-4 w-4 mr-1" />
                 {t("detail.registerNotice")}
               </Button>
             )}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={t("units.moreActions")}>
+                <Button size="icon" variant="ghost" aria-label={t("units.moreActions")}>
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -1351,8 +1363,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {guarantee && (guarantee.status === "pending" || guarantee.status === "incomplete") && (
         <LeaseBanner
           tone="warning"
-          icon={Clock}
-          title={<>{t("leaseDetail.guaranteeBannerPrefix")} <strong>{t("guarantee.waiting")}</strong></>}
+          icon={GUARANTEE_DISPLAY[guarantee.status].icon}
+          title={<>{t("leaseDetail.guaranteeBannerPrefix")} <strong>{t(GUARANTEE_DISPLAY[guarantee.status].labelKey)}</strong></>}
           description={`${t("leaseDetail.guaranteeBannerExpected")}: ${formatCurrency(guarantee.expectedAmount, currency, locale)} · ${t("leaseDetail.guaranteeBannerReceived")}: ${formatCurrency(guarantee.receivedAmount, currency, locale)}`}
         />
       )}
@@ -1370,43 +1382,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
         />
       )}
 
-      {(() => {
-        const scheduled = lease.moveOutScheduledDate;
-        if (!scheduled) return null;
-        if (scheduled >= today) return null;
-        const checklistValues = Object.values(lease.moveOutChecklist);
-        const total = checklistValues.length;
-        const done = checklistValues.filter(Boolean).length;
-        if (done === total) return null;
-        return (
-          <LeaseBanner
-            tone="warning"
-            icon={AlertTriangle}
-            title={t("lease.moveOutOverdue.title").replace("{date}", formatDate(scheduled, locale))}
-            description={t("lease.moveOutOverdue.description")
-              .replace("{done}", String(done))
-              .replace("{total}", String(total))}
-            actions={canWrite &&
-              <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    document.getElementById("move-out-checklist")?.scrollIntoView({ behavior: "smooth", block: "start" });
-                  }}
-                >
-                  {t("lease.moveOutOverdue.completeChecklist")}
-                </Button>
-                {!lease.moveOutActualDate && (
-                  <Button size="sm" variant="outline" onClick={() => openMoveOutForm({ mode: "complete" })}>
-                    {t("lease.moveOutOverdue.recordMoveOut")}
-                  </Button>
-                )}
-              </>
-            }
-          />
-        );
-      })()}
+      <LeaseMoveOutOverdueBanner
+        lease={lease} today={today} locale={locale} canWrite={canWrite} showOccupancyOps={showOccupancyOps}
+        onCompleteChecklist={() => document.getElementById("move-out-checklist")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+        onRecordMoveOut={() => openMoveOutForm({ mode: "complete" })}
+      />
 
       {(() => {
         if (!showOccupancyOps) return null;
@@ -1447,41 +1427,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       })()}
 
       {/* End-of-lease approaching */}
-      {(() => {
-        if (lease.lifecycleStage !== "active") return null;
-        if (lease.moveOutActualDate) return null;
-        const END_WARN_DAYS = 60;
-        const endIso = lease.endDate;
-        if (!endIso) return null;
-        const toUTC = (iso: string) => { const [y,m,d] = iso.split("-").map(Number); return Date.UTC(y, (m||1)-1, d||1); };
-        const days = Math.round((toUTC(endIso) - toUTC(today)) / 86400000);
-        if (days > END_WARN_DAYS) return null;
-        let headline: string;
-        if (days < 0) headline = t("lease.endingSoon.passed");
-        else if (days === 0) headline = t("lease.endingSoon.today");
-        else if (days === 1) headline = t("lease.endingSoon.tomorrow");
-        else headline = t("lease.endingSoon.title").replace("{days}", String(days));
-        const showScheduleMoveOut = !lease.noticeGiven && moveOutStatus === "not-scheduled";
-        return (
-          <LeaseBanner
-            tone="warning"
-            icon={Clock}
-            title={headline}
-            actions={canWrite &&
-              <>
-                <Button size="sm" variant="outline" onClick={() => setNewAmendmentSignal(n => n + 1)}>
-                  {t("lease.endingSoon.suggestAmendment")}
-                </Button>
-                {showScheduleMoveOut && (
-                  <Button size="sm" variant="outline" onClick={() => openMoveOutForm({ prefillScheduled: endIso })}>
-                    {t("lease.endingSoon.suggestMoveOut")}
-                  </Button>
-                )}
-              </>
-            }
-          />
-        );
-      })()}
+      <LeaseEndingSoonBanner
+        lease={lease} today={today} canWrite={canWrite} showOccupancyOps={showOccupancyOps}
+        onCreateAmendment={() => setNewAmendmentSignal(n => n + 1)}
+        onScheduleMoveOut={date => openMoveOutForm({ prefillScheduled: date })}
+      />
 
       {/* Overdue end banner */}
       {missingMainAssignment && (
@@ -1512,16 +1462,13 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Lease Summary */}
       <Collapsible open={leaseSummaryOpen} onOpenChange={setLeaseSummaryOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">{t("detail.leaseSummary")}</CardTitle>
+          <SectionHeader title={<>{t("detail.leaseSummary")}</>}>
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", leaseSummaryOpen && "rotate-180")} />
                 </span>
               </div>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
             <CardContent className="space-y-4">
           {(() => {
@@ -1552,9 +1499,13 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
               (sortedAssignments[0].rentShare ?? 0) === 0 &&
               (sortedAssignments[0].chargesShare ?? 0) === 0 &&
               (lease.monthlyRent > 0 || lease.monthlyCharges > 0);
+            const { rent: monthlyRent, charges, unitRentShares: indexedShares } =
+              displayedMonthlyPricing(lease, summaryDate, integrityState, sortedAssignments);
             const pricingFor = (a: typeof sortedAssignments[number]) => ({
-              rent: pricingFallbackApplies ? lease.monthlyRent : a.rentShare,
-              charges: pricingFallbackApplies ? lease.monthlyCharges : a.chargesShare,
+              rent: pricingFallbackApplies ? monthlyRent
+                : !lease.indexationEnabled ? a.rentShare
+                : monthlyRent === null ? null : indexedShares?.get(a.unitId) ?? null,
+              charges: !hasContractualCharges(lease) ? 0 : pricingFallbackApplies ? charges : a.chargesShare,
             });
             const pricingMode = lease.pricingMode ?? "separated";
             return (
@@ -1628,7 +1579,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                           const u = units.find(x => x.id === a.unitId);
                           if (!u) return null;
                           const rowPricing = pricingFor(a);
-                          const rowTotal = (rowPricing.rent ?? 0) + (rowPricing.charges ?? 0);
+                          const rowTotal = rowPricing.rent == null || rowPricing.charges == null
+                            ? null : rowPricing.rent + rowPricing.charges;
                           // Per-unit signed date: lease.signedDate for inception units;
                           // otherwise the signedDate of the amendment that added this unit.
                           let signedFor: string | null = null;
@@ -1655,21 +1607,23 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                               <TableCell className="py-1 text-sm text-muted-foreground">{formatDate(a.endDate ?? effEndDate, locale)}</TableCell>
                               <TableCell className="py-1 text-right text-sm tabular-nums">{rowPricing.rent != null ? formatCurrency(rowPricing.rent, currency, locale) : "—"}</TableCell>
                               <TableCell className="py-1 text-right text-sm tabular-nums">{rowPricing.charges != null ? formatCurrency(rowPricing.charges, currency, locale) : "—"}</TableCell>
-                              <TableCell className="py-1 text-right text-sm font-medium tabular-nums">{formatCurrency(rowTotal, currency, locale)}</TableCell>
+                              <TableCell className="py-1 text-right text-sm font-medium tabular-nums">{cycleAmount(rowTotal)}</TableCell>
                             </TableRow>
                           );
                         })}
                         {(() => {
                           const pricedAssignments = Array.from(sortedAssignments, pricingFor);
-                          const sumR = pricedAssignments.reduce((s, pricing) => s + (pricing.rent ?? 0), 0);
-                          const sumC = pricedAssignments.reduce((s, pricing) => s + (pricing.charges ?? 0), 0);
-                          const grand = sumR + sumC;
+                          const sumR = pricedAssignments.some(row => row.rent == null) ? monthlyRent
+                            : pricedAssignments.reduce((s, pricing) => s + (pricing.rent ?? 0), 0);
+                          const sumC = pricedAssignments.some(row => row.charges == null) ? charges
+                            : pricedAssignments.reduce((s, pricing) => s + (pricing.charges ?? 0), 0);
+                          const grand = sumR === null ? null : sumR + sumC;
                           return (
                             <TableRow className="border-t border-border bg-muted/30 h-9">
-                              <TableCell colSpan={4} className="py-1 text-sm font-medium text-muted-foreground">Total</TableCell>
-                              <TableCell className="py-1 text-right text-sm font-semibold text-foreground tabular-nums">{formatCurrency(sumR, currency, locale)}</TableCell>
+                              <TableCell colSpan={4} className="py-1 text-sm font-medium text-muted-foreground">{t("common.total")}</TableCell>
+                              <TableCell className="py-1 text-right text-sm font-semibold text-foreground tabular-nums">{cycleAmount(sumR)}</TableCell>
                               <TableCell className="py-1 text-right text-sm font-semibold text-foreground tabular-nums">{formatCurrency(sumC, currency, locale)}</TableCell>
-                              <TableCell className="py-1 text-right text-sm font-semibold text-foreground tabular-nums">{formatCurrency(grand, currency, locale)}</TableCell>
+                              <TableCell className="py-1 text-right text-sm font-semibold text-foreground tabular-nums">{cycleAmount(grand)}</TableCell>
                             </TableRow>
                           );
                         })()}
@@ -1703,19 +1657,16 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Payer Accounts */}
       <Collapsible open={payerAccountsOpen} onOpenChange={setPayerAccountsOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">{t("lease.payerAccounts")}</CardTitle>
+          <SectionHeader title={<>{t("lease.payerAccounts")}</>}>
               <div className="flex items-center gap-2">
-                {canWrite && <Button size="sm" variant="outline" className="h-8" onClick={(e) => { e.stopPropagation(); openPayerForm(null); }}>
+                {canWrite && <Button size="sm" variant="outline" onClick={(e) => { e.stopPropagation(); openPayerForm(null); }}>
                   <Plus className="h-3.5 w-3.5 mr-1" /> {t("lease.addPayer")}
                 </Button>}
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", payerAccountsOpen && "rotate-180")} />
                 </span>
               </div>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
             <CardContent>
               {(lease.payerAccounts ?? []).length === 0 ? (
@@ -1750,10 +1701,10 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                           <TableCell className="text-right">
                             {canWrite && (
                             <div className="flex gap-1 justify-end">
-                              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openPayerForm(pa.id)} aria-label={t("lease.editPayer")}>
+                              <Button variant="ghost" size="icon" onClick={() => openPayerForm(pa.id)} aria-label={t("lease.editPayer")}>
                                 <Pencil className="h-3.5 w-3.5" />
                               </Button>
-                              <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => removePayerAccount(pa.id)} aria-label={t("lease.removePayer")}>
+                              <Button variant="ghost" size="icon" onClick={() => removePayerAccount(pa.id)} aria-label={t("lease.removePayer")}>
                                 <Trash2 className="h-3.5 w-3.5" />
                               </Button>
                             </div>
@@ -1786,16 +1737,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {isAdvanceBilling && (
         <Collapsible open={advanceBillingOpen} onOpenChange={setAdvanceBillingOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">
-                {t("advanceCycle.title")}
-              </CardTitle>
+          <SectionHeader title={<>{t("advanceCycle.title")}</>}>
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", advanceBillingOpen && "rotate-180")} />
               </span>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
@@ -1804,27 +1750,28 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                 <p className="text-sm font-medium text-foreground">{t("advanceCycle.everyN").replace("{n}", String(lease.rentFormula))}</p>
               </div>
               <div>
-                <p className="text-xs text-muted-foreground">{t("advanceCycle.paidFrom")}</p>
+                <p className="text-xs text-muted-foreground">{t("advanceCycle.from")}</p>
                 <p className="text-sm font-medium text-foreground">{currentCycle ? formatDate(currentCycle.startDate, locale) : "—"}</p>
               </div>
               <div>
-                <p className="text-xs text-muted-foreground">{t("advanceCycle.paidUntil")}</p>
+                <p className="text-xs text-muted-foreground">{t("advanceCycle.until")}</p>
                 <p className="text-sm font-medium text-foreground">{currentCycle ? formatDate(currentCycle.endDate, locale) : "—"}</p>
               </div>
               <div>
                 <p className="text-xs text-muted-foreground">{t("advanceCycle.nextDueDate")}</p>
-                <p className="text-sm font-medium text-foreground">{nextCycle ? formatDate(nextCycle.startDate, locale) : "—"}</p>
+                <p className="text-sm font-medium text-foreground">{nextCycle ? formatDate(nextCycle.dueDate, locale) : "—"}</p>
               </div>
               <div>
                 <p className="text-xs text-muted-foreground">{t("advanceCycle.nextDueAmount")}</p>
-                <p className="text-sm font-medium text-foreground">{nextCycle ? formatCurrency(nextCycle.total, currency, locale) : "—"}</p>
+                <p className="text-sm font-medium text-foreground">{nextCycle ? cycleAmount(nextCycle.outstanding) : "—"}</p>
+                {nextCycle?.status === "not-scheduled" && <span className="text-xs text-muted-foreground">{t("advanceCycle.estimated")}</span>}
               </div>
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-3 gap-4 border-t pt-3">
               <div>
                 <p className="text-xs text-muted-foreground">{t("advanceCycle.monthlyRent")}</p>
-                <p className="text-sm font-medium text-foreground">{formatCurrency(effRent, currency, locale)}</p>
+                <p className="text-sm font-medium text-foreground">{cycleAmount(displayedMonthlyRent(lease, todayIso, integrityState))}</p>
               </div>
               <div>
                 <p className="text-xs text-muted-foreground">{t("advanceCycle.monthlyCharges")}</p>
@@ -1832,13 +1779,14 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
               </div>
               <div>
                 <p className="text-xs text-muted-foreground">{t("advanceCycle.cycleTotal")}</p>
-                <p className="text-lg font-bold text-foreground">{currentCycle ? formatCurrency(currentCycle.total, currency, locale) : "—"}</p>
+                <p className="text-lg font-bold text-foreground">{currentCycle ? cycleAmount(currentCycle.total) : "—"}</p>
               </div>
             </div>
 
+            {cycles.some(c => c.total === null) && <p role="alert" className="text-sm text-warning">{t("advanceCycle.unknownTerms")}</p>}
             <Collapsible open={cyclesOpen} onOpenChange={setCyclesOpen}>
               <CollapsibleTrigger asChild>
-                <Button variant="ghost" size="sm" className="w-full justify-between text-xs text-muted-foreground hover:text-foreground">
+                <Button variant="ghost" size="sm" className="w-full justify-between text-muted-foreground hover:text-foreground">
                   {t("advanceCycle.allCycles")}
                   <ChevronDown className={`h-3.5 w-3.5 transition-transform duration-200 ${cyclesOpen ? "rotate-180" : ""}`} />
                 </Button>
@@ -1850,48 +1798,30 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                       <TableRow>
                         <TableHead className="text-xs">#</TableHead>
                         <TableHead className="text-xs">{t("advanceCycle.period")}</TableHead>
+                        <TableHead className="text-xs">{t("payments.dueDate")}</TableHead>
                         <TableHead className="text-xs text-right">{t("advanceCycle.rent")}</TableHead>
                         <TableHead className="text-xs text-right">{t("advanceCycle.charges")}</TableHead>
                         <TableHead className="text-xs text-right">{t("advanceCycle.total")}</TableHead>
                         <TableHead className="text-xs text-right">{t("advanceCycle.paid")}</TableHead>
-                        <TableHead className="text-xs">Status</TableHead>
+                        {hasCycleCredits && <TableHead className="text-xs text-right">{t("advanceCycle.credited")}</TableHead>}
+                        <TableHead className="text-xs">{t("table.status")}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {cycles.map(c => {
                         const isCurrent = currentCycle?.index === c.index;
-                        const paid = getCyclePaidAmount(c, receivables);
-                        const fullyPaid = paid >= c.total - 0.005;
-                        let status: "paid" | "late" | "current" | "future";
-                        let statusLabel: string;
-                        let statusClass: string;
-                        if (fullyPaid) {
-                          status = "paid"; statusLabel = "Paid";
-                          statusClass = "bg-success/10 text-success border-success/20";
-                        } else if (c.endDate < todayIso) {
-                          status = "late"; statusLabel = "Late";
-                          statusClass = "bg-destructive/10 text-destructive border-destructive/20";
-                        } else if (c.startDate <= todayIso) {
-                          status = "current"; statusLabel = paid > 0 ? "Partially paid" : "Due";
-                          statusClass = paid > 0
-                            ? "bg-warning/10 text-warning border-warning/20"
-                            : "bg-primary/10 text-primary border-primary/20";
-                        } else {
-                          status = "future"; statusLabel = "Future";
-                          statusClass = "bg-muted text-muted-foreground border-border";
-                        }
                         return (
                           <TableRow key={c.index} className={isCurrent ? "bg-primary/5 font-medium" : ""}>
-                            <TableCell className="text-xs">{c.index}{isCurrent && <span className="ml-1 text-xs text-primary">●</span>}</TableCell>
+                            <TableCell className="text-xs" aria-current={isCurrent ? "date" : undefined}>{c.index}</TableCell>
                             <TableCell className="text-xs">{formatDate(c.startDate, locale)} → {formatDate(c.endDate, locale)}</TableCell>
-                            <TableCell className="text-xs text-right">{formatCurrency(c.rentTotal, currency, locale)}</TableCell>
-                            <TableCell className="text-xs text-right">{formatCurrency(c.chargesTotal, currency, locale)}</TableCell>
-                            <TableCell className="text-xs text-right font-medium">{formatCurrency(c.total, currency, locale)}</TableCell>
-                            <TableCell className={`text-xs text-right ${fullyPaid ? "text-success" : "text-muted-foreground"}`}>{formatCurrency(paid, currency, locale)}</TableCell>
+                            <TableCell className="text-xs">{formatDate(c.dueDate, locale)}</TableCell>
+                            <TableCell className="text-xs text-right">{cycleAmount(c.rentTotal)}</TableCell>
+                            <TableCell className="text-xs text-right">{cycleAmount(c.chargesTotal)}</TableCell>
+                            <TableCell className="text-xs text-right font-medium">{cycleAmount(c.total)}</TableCell>
+                            <TableCell className={`text-xs text-right ${c.status === "paid" ? "text-success" : "text-muted-foreground"}`}>{cycleAmount(c.paid)}</TableCell>
+                            {hasCycleCredits && <TableCell className="text-xs text-right">{cycleAmount(c.credited)}</TableCell>}
                             <TableCell className="text-xs">
-                              <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-xs font-medium ${statusClass}`}>
-                                {statusLabel}
-                              </span>
+                              <StatusBadge status={c.status} labelKey={c.status === "not-scheduled" ? "advanceCycle.estimated" : undefined} />
                             </TableCell>
                           </TableRow>
                         );
@@ -1910,10 +1840,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Deposit / Guarantee Card */}
       <Collapsible open={depositOpen} onOpenChange={setDepositOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex items-center gap-1.5 flex-1 justify-start">
-              {t("detail.depositGuarantee")}
+        <SectionHeader titleClassName="flex items-center gap-1.5" title={<>{t("detail.depositGuarantee")}
               {guarantee && (() => {
                 const d = GUARANTEE_DISPLAY[guarantee.status];
                 const Icon = d.icon;
@@ -1923,8 +1850,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                     {t(d.labelKey)}
                   </span>
                 );
-              })()}
-            </CardTitle>
+              })()}</>}>
             <div className="flex items-center gap-2">
               {canWrite && <Button variant="outline" size="sm" onClick={(e) => { e.stopPropagation(); openGuaranteeForm(); }}>
                 {guarantee ? <><Pencil className="h-3.5 w-3.5 mr-1" />{t("action.edit")}</> : <><Plus className="h-3.5 w-3.5 mr-1" />{t("detail.addGuarantee")}</>}
@@ -1933,8 +1859,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", depositOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent>
           {guarantee ? (
@@ -1971,14 +1896,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Occupancy Operations */}
       <Collapsible open={occupancyOpen} onOpenChange={setOccupancyOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 text-left">{t("detail.occupancyOps")}</CardTitle>
+        <SectionHeader title={<>{t("detail.occupancyOps")}</>}>
             <span className="inline-flex items-center justify-center h-7 w-7">
               <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", occupancyOpen && "rotate-180")} />
             </span>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent>
         <div className="grid gap-6 lg:grid-cols-2">
@@ -2053,6 +1975,22 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   <CardHeader className="pb-3">{renderHeader(t("detail.moveOut"), moDisplay, MoIcon, moveOutStatus, () => openMoveOutForm({ mode: "schedule" }), () => openMoveOutForm({ mode: "complete" }), t("lease.moveOutOverdue.recordMoveOut"), LogOut)}</CardHeader>
                   <CardContent className="space-y-3 flex-1">
                     {renderDates(lease.moveOutScheduledDate, lease.moveOutActualDate)}
+                    {(lease.returnStatus || lease.moveOutActualDate) && (
+                      <div className="space-y-1 border-b pb-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium">{t("table.returnStatus")}</span>
+                          <StatusBadge status={lease.returnStatus ?? "pending"} />
+                          {canWrite && (
+                            <Button variant="ghost" size="icon" className="ml-auto"
+                              aria-label={t("leaseDialog.returnStatus")} title={t("leaseDialog.returnStatus")}
+                              onClick={openReturnForm}>
+                              <Pencil className="h-4 w-4" />
+                            </Button>
+                          )}
+                        </div>
+                        {lease.returnNotes && <p className="break-words whitespace-pre-line text-sm text-muted-foreground">{lease.returnNotes}</p>}
+                      </div>
+                    )}
                     {moveOutStatus === "not-scheduled" ? (
                       <div className="space-y-2">
                         <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide min-h-[1.25rem]">{t("detail.checklist")}</p>
@@ -2097,13 +2035,13 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                 <div className="text-muted-foreground font-medium text-right">{t("detail.consumption")}</div>
 
                 <div className="flex items-center gap-1.5 text-foreground"><Zap className="h-3.5 w-3.5 text-warning" />{t("detail.electricity")}</div>
-                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.electricity")} ${t("detail.moveInMeter")}`} className="h-8 text-sm pr-10" value={lease.moveInMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveInMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span></div>
-                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.electricity")} ${t("detail.moveOutMeter")}`} className="h-8 text-sm pr-10" value={lease.moveOutMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveOutMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span></div>
+                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.electricity")} ${t("detail.moveInMeter")}`} className="pr-10" value={lease.moveInMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveInMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span></div>
+                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.electricity")} ${t("detail.moveOutMeter")}`} className="pr-10" value={lease.moveOutMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveOutMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span></div>
                 <div className="text-sm font-semibold text-foreground text-right tabular-nums">{formatMeterConsumption(lease.moveInMeterReading, lease.moveOutMeterReading, "kWh")}</div>
 
                 <div className="flex items-center gap-1.5 text-foreground"><Droplet className="h-3.5 w-3.5 text-primary" />{t("detail.water")}</div>
-                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.water")} ${t("detail.moveInMeter")}`} className="h-8 text-sm pr-8" value={lease.moveInWaterMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveInWaterMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span></div>
-                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.water")} ${t("detail.moveOutMeter")}`} className="h-8 text-sm pr-8" value={lease.moveOutWaterMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveOutWaterMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span></div>
+                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.water")} ${t("detail.moveInMeter")}`} className="pr-8" value={lease.moveInWaterMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveInWaterMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span></div>
+                <div className="relative"><BlurSaveInput disabled={!canWrite} inputMode="decimal" placeholder="—" ariaLabel={`${t("detail.water")} ${t("detail.moveOutMeter")}`} className="pr-8" value={lease.moveOutWaterMeterReading ?? ""} onCommit={value => handleUpdateMeter("moveOutWaterMeterReading", value)} /><span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span></div>
                 <div className="text-sm font-semibold text-foreground text-right tabular-nums">{formatMeterConsumption(lease.moveInWaterMeterReading, lease.moveOutWaterMeterReading, "m³")}</div>
               </div>
             </CardContent>
@@ -2130,16 +2068,16 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                       {(lease.keys ?? []).map(k => (
                         <div key={k.id} className="contents">
                           <Select disabled={!canWrite} value={k.kind} onValueChange={(v) => patchKeyItem(k.id, { kind: v as "key" | "badge" })}>
-                            <SelectTrigger className="h-8 text-sm min-w-0 w-full"><SelectValue /></SelectTrigger>
+                            <SelectTrigger><SelectValue /></SelectTrigger>
                             <SelectContent>
                               <SelectItem value="key">{t("detail.kindKey")}</SelectItem>
                               <SelectItem value="badge">{t("detail.kindBadge")}</SelectItem>
                             </SelectContent>
                           </Select>
-                          <BlurSaveInput disabled={!canWrite} className="h-8 text-sm min-w-0 w-full" ariaLabel={t("detail.identifier")} placeholder={t("detail.identifier")} value={k.label} onCommit={value => patchKeyItem(k.id, { label: value })} />
-                          <DateInput disabled={!canWrite} className="h-8 text-sm min-w-0 w-full" value={k.handedOverDate ?? ""} onChange={value => patchKeyItem(k.id, { handedOverDate: value || null })} />
-                          <DateInput disabled={!canWrite} className="h-8 text-sm min-w-0 w-full" value={k.returnedDate ?? ""} onChange={value => patchKeyItem(k.id, { returnedDate: value || null })} />
-                          {canWrite ? <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeKeyItem(k.id)}><Trash2 className="h-3.5 w-3.5" /></Button> : <span />}
+                          <BlurSaveInput disabled={!canWrite} className="min-w-0 w-full" ariaLabel={t("detail.identifier")} placeholder={t("detail.identifier")} value={k.label} onCommit={value => patchKeyItem(k.id, { label: value })} />
+                          <DateInput disabled={!canWrite} value={k.handedOverDate ?? ""} onChange={value => patchKeyItem(k.id, { handedOverDate: value || null })} />
+                          <DateInput disabled={!canWrite} value={k.returnedDate ?? ""} onChange={value => patchKeyItem(k.id, { returnedDate: value || null })} />
+                          {canWrite ? <Button variant="ghost" size="icon" onClick={() => removeKeyItem(k.id)}><Trash2 className="h-3.5 w-3.5" /></Button> : <span />}
                         </div>
                       ))}
                     </div>
@@ -2157,14 +2095,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Receivables */}
       <Collapsible open={receivablesOpen} onOpenChange={setReceivablesOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">{t("leaseDetail.receivables")}</CardTitle>
+          <SectionHeader title={<>{t("leaseDetail.receivables")}</>}>
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", receivablesOpen && "rotate-180")} />
               </span>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
             <CardContent>
               {receivableCurrencyMismatch && (
@@ -2252,14 +2187,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       {/* Cash Receipts */}
       <Collapsible open={cashReceiptsOpen} onOpenChange={setCashReceiptsOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">{t("leaseDetail.cashReceipts")}</CardTitle>
+          <SectionHeader title={<>{t("leaseDetail.cashReceipts")}</>}>
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", cashReceiptsOpen && "rotate-180")} />
               </span>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
             <CardContent>
               {receipts.length === 0 ? (
@@ -2303,14 +2235,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
         return (
           <Collapsible open={allocationsOpen} onOpenChange={setAllocationsOpen}>
             <Card>
-              <CollapsibleTrigger asChild>
-                <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-                  <CardTitle className="text-base font-medium flex-1 text-left">{t("leaseDetail.allocationHistory")}</CardTitle>
+              <SectionHeader title={<>{t("leaseDetail.allocationHistory")}</>}>
                   <span className="inline-flex items-center justify-center h-7 w-7">
                     <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", allocationsOpen && "rotate-180")} />
                   </span>
-                </CardHeader>
-              </CollapsibleTrigger>
+                </SectionHeader>
               <CollapsibleContent>
                 <CardContent>
                   <Table>
@@ -2344,19 +2273,16 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       })()}
       <Collapsible open={notesOpen} onOpenChange={setNotesOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 text-left">{t("common.notes")}</CardTitle>
+        <SectionHeader title={<>{t("common.notes")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-2" onClick={(e) => { e.stopPropagation(); setNotesInput(lease.notes || ""); setNotesDialogOpen(true); }}>
+              {canWrite && <Button variant="outline" size="sm" className="gap-2" onClick={(e) => { e.stopPropagation(); setNotesInput(lease.notes || ""); setNotesDialogOpen(true); }}>
                 <Pencil className="h-3.5 w-3.5" />{t("action.edit")}
               </Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", notesOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
           <CardContent>
             {lease.notes
@@ -2368,8 +2294,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       </Collapsible>
 
       <div className="flex gap-4 text-xs text-muted-foreground">
-        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.created")}: {formatDate(lease.createdAt, locale)}</span>
-        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.updated")}: {formatDate(lease.updatedAt, locale)}</span>
+        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.created")}: {formatTimestampDate(lease.createdAt, property)}</span>
+        <span className="flex items-center gap-1"><Clock className="h-3 w-3" />{t("table.updated")}: {formatTimestampDate(lease.updatedAt, property)}</span>
       </div>
 
       {/* Edit Notes */}
@@ -2387,12 +2313,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       </Dialog>
 
       {/* Record Cash Receipt Sheet */}
-      <Dialog open={canWrite && receiptSheetOpen} onOpenChange={setReceiptSheetOpen}>
+      <Dialog open={canWrite && receiptSheetOpen} onOpenChange={open => { if (!receiptSubmission.saving) setReceiptSheetOpen(open); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{t("leaseDialog.recordReceipt")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-4">
-            <div>
-              <Label>{t("payments.dialog.sourceType")}</Label>
+            <FormField label={t("payments.dialog.sourceType")}>
               <Select value={formSourceType} onValueChange={v => setFormSourceType(v as CashReceiptSourceType)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -2401,19 +2326,19 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("payments.dialog.paymentDate")}</Label><DateInput value={formDate} onChange={setFormDate} /></div>
-            <div><Label>{t("leaseDialog.amountWithCurrency").replace("{currency}", currency)}</Label><Input type="number" step="0.01" min="0" value={formAmount} onChange={e => setFormAmount(e.target.value)} placeholder="0.00" /></div>
-            <div><Label>{t("payments.dialog.reference")}</Label><Input value={formRef} onChange={e => setFormRef(e.target.value)} /></div>
-            <div><Label>{t("common.notes")}</Label><Textarea value={formNotes} onChange={e => setFormNotes(e.target.value)} rows={2} /></div>
+            </FormField>
+            <FormField label={t("payments.dialog.paymentDate")}><DateInput value={formDate} onChange={setFormDate} /></FormField>
+            <FormField label={<>{t("leaseDialog.amountWithCurrency").replace("{currency}", currency)}</>}><Input type="number" step="0.01" min="0" value={formAmount} onChange={e => setFormAmount(e.target.value)} placeholder="0.00" /></FormField>
+            <FormField label={t("payments.dialog.reference")}><Input value={formRef} onChange={e => setFormRef(e.target.value)} /></FormField>
+            <FormField label={t("common.notes")}><Textarea value={formNotes} onChange={e => setFormNotes(e.target.value)} rows={2} /></FormField>
             <div className="flex items-center justify-between">
               <Label>{t("payments.dialog.autoAllocate")}</Label>
               <Switch checked={formAutoAllocate} onCheckedChange={setFormAutoAllocate} />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setReceiptSheetOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={handleAddReceipt} disabled={!formAmount}>{t("leaseDialog.recordReceipt")}</Button>
+            <Button variant="outline" disabled={receiptSubmission.saving} onClick={() => setReceiptSheetOpen(false)}>{t("action.cancel")}</Button>
+            <Button onClick={handleAddReceipt} disabled={!formAmount || receiptSubmission.saving}>{t("leaseDialog.recordReceipt")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2423,20 +2348,31 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
         <DialogContent>
           <DialogHeader><DialogTitle>{guarantee ? t("leaseDialog.editGuarantee") : t("leaseDialog.addGuarantee")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-4">
-            <div><Label>{t("table.type")}</Label>
+            <FormField label={t("table.type")}>
               <Select value={gType} onValueChange={v => setGType(v as GuaranteeType)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   {(Object.keys(GUARANTEE_TYPE_KEY) as GuaranteeType[]).map(k => <SelectItem key={k} value={k}>{t(GUARANTEE_TYPE_KEY[k])}</SelectItem>)}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
             <div><Label>{t("leaseDialog.expectedAmount")}</Label><Input type="text" inputMode="decimal" aria-invalid={!!gErrors.expectedAmount} className={cn(gErrors.expectedAmount && "border-destructive")} value={gExpected} onChange={e => { setGExpected(e.target.value); setGErrors(prev => ({ ...prev, expectedAmount: undefined })); }} />{gErrors.expectedAmount && <p className="text-sm text-destructive">{t(`validation.guarantee.${gErrors.expectedAmount}` as TranslationKey)}</p>}</div>
             <div><Label>{t("leaseDialog.receivedAmount")}</Label><Input type="text" inputMode="decimal" aria-invalid={!!gErrors.receivedAmount} className={cn(gErrors.receivedAmount && "border-destructive")} value={gReceived} onChange={e => { setGReceived(e.target.value); setGErrors(prev => ({ ...prev, receivedAmount: undefined, retentionAmount: undefined })); }} />{gErrors.receivedAmount && <p className="text-sm text-destructive">{t(`validation.guarantee.${gErrors.receivedAmount}` as TranslationKey)}</p>}</div>
-            <div><Label>{t("detail.receivedDate")}</Label><DateInput value={gReceivedDate} onChange={value => { setGReceivedDate(value); if (validateDateOrder([{ earlier: value, later: gReleaseDate, message: t("validation.dates.releasedBeforeReceived") }]).length === 0) setGReleaseDateError(""); }} /></div>
-            <div><Label>{t("detail.releaseDate")}</Label><DateInput value={gReleaseDate} aria-invalid={!!gReleaseDateError} onChange={value => { setGReleaseDate(value); setGErrors(prev => ({ ...prev, retentionAmount: undefined })); if (validateDateOrder([{ earlier: gReceivedDate, later: value, message: t("validation.dates.releasedBeforeReceived") }]).length === 0) setGReleaseDateError(""); }} />{gReleaseDateError && <p className="text-sm text-destructive">{gReleaseDateError}</p>}</div>
+            <FormField label={t("detail.receivedDate")}>
+              <DateInput value={gReceivedDate} onChange={value => {
+                setGReceivedDate(value);
+                setGReleaseDateError(releaseDateError(value, gReleaseDate));
+              }} />
+            </FormField>
+            <FormField label={t("detail.releaseDate")} error={gReleaseDateError}>
+              <DateInput value={gReleaseDate} onChange={value => {
+                setGReleaseDate(value);
+                setGErrors(prev => ({ ...prev, retentionAmount: undefined }));
+                setGReleaseDateError(releaseDateError(gReceivedDate, value));
+              }} />
+            </FormField>
             <div><Label>{t("leaseDialog.retentionAmount")}</Label><Input type="text" inputMode="decimal" aria-invalid={!!gErrors.retentionAmount} className={cn(gErrors.retentionAmount && "border-destructive")} value={gRetention} onChange={e => { setGRetention(e.target.value); setGErrors(prev => ({ ...prev, retentionAmount: undefined })); }} />{gErrors.retentionAmount && <p className="text-sm text-destructive">{t(`validation.guarantee.${gErrors.retentionAmount}` as TranslationKey)}</p>}</div>
-            <div><Label>{t("common.notes")}</Label><Textarea value={gNotes} onChange={e => setGNotes(e.target.value)} rows={2} /></div>
+            <FormField label={t("common.notes")}><Textarea value={gNotes} onChange={e => setGNotes(e.target.value)} rows={2} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" disabled={gSaving} onClick={() => setGuaranteeSheetOpen(false)}>{t("action.cancel")}</Button>
@@ -2450,7 +2386,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
         <DialogContent>
           <DialogHeader><DialogTitle>{lease.noticeGiven ? t("detail.editNotice") : t("leaseDialog.registerNotice")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-4">
-            <div><Label>{t("detail.noticeDate")}</Label><DateInput value={nDate} max={nNewEnd || undefined} onChange={handleNoticeDateChange} /></div>
+            <FormField label={t("detail.noticeDate")}><DateInput value={nDate} max={nNewEnd || undefined} onChange={handleNoticeDateChange} /></FormField>
             <div>
               <Label className="flex items-center gap-1.5">
                 {t("leaseDialog.newEndDate")}
@@ -2470,7 +2406,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
               <DateInput value={nNewEnd} min={nDate || undefined} onChange={value => { setNNewEnd(value); setNNewEndTouched(true); }} />
               {!nNewEndTouched && <p className="mt-1 text-xs text-muted-foreground">{t("leaseDialog.newEndDateHint")}</p>}
             </div>
-            <div><Label>{t("detail.reason")}</Label><Textarea value={nReason} onChange={e => setNReason(e.target.value)} rows={2} /></div>
+            <FormField label={t("detail.reason")}><Textarea value={nReason} onChange={e => setNReason(e.target.value)} rows={2} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setNoticeSheetOpen(false)}>{t("action.cancel")}</Button>
@@ -2501,24 +2437,24 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           <div className="space-y-4 mt-4">
             {moveInMode === "schedule" ? (
               <>
-                <div><Label>{t("leaseDialog.scheduledDate")}</Label><DateInput value={miScheduled} onChange={setMiScheduled} /></div>
-                <div className="grid grid-cols-2 gap-3">
+                <FormField label={t("leaseDialog.scheduledDate")} error={scheduledMoveInError}><DateInput value={miScheduled} onChange={setMiScheduled} /></FormField>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <Label className="flex items-center gap-1.5"><Zap className="h-3.5 w-3.5 text-warning" />{t("leaseDialog.electricityMeter")}</Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={miMeter} onChange={e => setMiMeter(e.target.value)} className="h-8 text-sm pr-10" placeholder="—" />
+                      <Input inputMode="decimal" value={miMeter} onChange={e => setMiMeter(e.target.value)} className="pr-10" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span>
                     </div>
                   </div>
                   <div>
                     <Label className="flex items-center gap-1.5"><Droplet className="h-3.5 w-3.5 text-primary" />{t("leaseDialog.waterMeter")}</Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={miWaterMeter} onChange={e => setMiWaterMeter(e.target.value)} className="h-8 text-sm pr-8" placeholder="—" />
+                      <Input inputMode="decimal" value={miWaterMeter} onChange={e => setMiWaterMeter(e.target.value)} className="pr-8" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span>
                     </div>
                   </div>
                 </div>
-                <div><Label>{t("leaseDialog.keysHandedOver")}</Label><Input type="number" min={0} value={miKeys} onChange={e => setMiKeys(e.target.value)} /></div>
+                <FormField label={t("leaseDialog.keysHandedOver")}><Input type="number" min={0} value={miKeys} onChange={e => setMiKeys(e.target.value)} /></FormField>
               </>
             ) : (
               <>
@@ -2526,19 +2462,19 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   <Label>{t("leaseDialog.scheduledDate")}</Label>
                   <p className="text-sm text-muted-foreground mt-1">{miScheduled ? formatDate(miScheduled, locale) : "—"}</p>
                 </div>
-                <div><Label>{t("detail.actual")}</Label><DateInput value={miActualDate} onChange={setMiActualDate} /></div>
-                <div className="grid grid-cols-2 gap-3">
+                <FormField label={t("detail.actual")} error={moveInError}><DateInput value={miActualDate} onChange={setMiActualDate} /></FormField>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <Label className="flex items-center gap-1.5"><Zap className="h-3.5 w-3.5 text-warning" />{t("leaseDialog.electricityMeter")}</Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={miMeter} onChange={e => setMiMeter(e.target.value)} className="h-8 text-sm pr-10" placeholder="—" />
+                      <Input inputMode="decimal" value={miMeter} onChange={e => setMiMeter(e.target.value)} className="pr-10" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span>
                     </div>
                   </div>
                   <div>
                     <Label className="flex items-center gap-1.5"><Droplet className="h-3.5 w-3.5 text-primary" />{t("leaseDialog.waterMeter")}</Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={miWaterMeter} onChange={e => setMiWaterMeter(e.target.value)} className="h-8 text-sm pr-8" placeholder="—" />
+                      <Input inputMode="decimal" value={miWaterMeter} onChange={e => setMiWaterMeter(e.target.value)} className="pr-8" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span>
                     </div>
                   </div>
@@ -2562,15 +2498,15 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                         {(lease.keys ?? []).map(k => (
                           <div key={k.id} className="contents">
                             <Select value={k.kind} onValueChange={(v) => patchKeyItem(k.id, { kind: v as "key" | "badge" })}>
-                              <SelectTrigger className="h-8 text-sm min-w-0 w-full"><SelectValue /></SelectTrigger>
+                              <SelectTrigger><SelectValue /></SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="key">{t("detail.kindKey")}</SelectItem>
                                 <SelectItem value="badge">{t("detail.kindBadge")}</SelectItem>
                               </SelectContent>
                             </Select>
-                            <BlurSaveInput className="h-8 text-sm min-w-0 w-full" ariaLabel={t("detail.identifier")} placeholder={t("detail.identifier")} value={k.label} onCommit={value => patchKeyItem(k.id, { label: value })} />
-                            <DateInput className="h-8 text-sm min-w-0 w-full" value={k.handedOverDate ?? ""} onChange={value => patchKeyItem(k.id, { handedOverDate: value || null })} />
-                            <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeKeyItem(k.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
+                            <BlurSaveInput className="min-w-0 w-full" ariaLabel={t("detail.identifier")} placeholder={t("detail.identifier")} value={k.label} onCommit={value => patchKeyItem(k.id, { label: value })} />
+                            <DateInput value={k.handedOverDate ?? ""} onChange={value => patchKeyItem(k.id, { handedOverDate: value || null })} />
+                            <Button type="button" variant="ghost" size="icon" onClick={() => removeKeyItem(k.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
                           </div>
                         ))}
                       </div>
@@ -2583,8 +2519,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           <DialogFooter>
             <Button variant="outline" onClick={() => setMoveInSheetOpen(false)}>{t("action.cancel")}</Button>
             {moveInMode === "schedule"
-              ? <Button onClick={handleScheduleMoveIn}>{t("action.save")}</Button>
-              : <Button onClick={handleConfirmMoveIn} disabled={!miActualDate}>{t("leaseDialog.confirmMoveIn")}</Button>}
+              ? <Button onClick={handleScheduleMoveIn} disabled={!!scheduledMoveInError}>{t("action.save")}</Button>
+              : <Button onClick={handleConfirmMoveIn} disabled={!miActualDate || !!moveInError}>{t("leaseDialog.confirmMoveIn")}</Button>}
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2596,9 +2532,9 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           <div className="space-y-4 mt-4">
             {moveOutMode === "schedule" ? (
               <>
-                <div><Label>{t("leaseDialog.scheduledDate")}</Label><DateInput value={moScheduled} onChange={setMoScheduled} /></div>
-                {closureReceivablesWarning(moScheduled, "moveOut")}
-                <div><Label>{t("common.notes")}</Label><Textarea value={moNotes} onChange={e => setMoNotes(e.target.value)} rows={2} /></div>
+                <FormField label={t("leaseDialog.scheduledDate")}><DateInput value={moScheduled} onChange={setMoScheduled} /></FormField>
+                <LeaseClosureWarnings lease={lease} endDate={moScheduled} context="moveOut" />
+                <FormField label={t("common.notes")}><Textarea value={moNotes} onChange={e => setMoNotes(e.target.value)} rows={2} /></FormField>
               </>
             ) : (
               <>
@@ -2606,16 +2542,16 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   <Label>{t("leaseDialog.scheduledDate")}</Label>
                   <p className="text-sm text-muted-foreground mt-1">{moScheduled ? formatDate(moScheduled, locale) : "—"}</p>
                 </div>
-                <div><Label>{t("detail.actual")}</Label><DateInput value={moActualDate} onChange={setMoActualDate} /></div>
-                {closureReceivablesWarning(moActualDate, "moveOut")}
-                <div className="grid grid-cols-2 gap-3">
+                <FormField label={t("detail.actual")}><DateInput value={moActualDate} onChange={setMoActualDate} /></FormField>
+                <LeaseClosureWarnings lease={lease} endDate={moActualDate} context="moveOut" />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div>
                     <Label className="flex items-center gap-1.5">
                       <Zap className="h-3.5 w-3.5 text-warning" />
                       {t("leaseDialog.electricityMeter")}
                     </Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={moMeter} onChange={e => setMoMeter(e.target.value)} className="h-8 text-sm pr-10" placeholder="—" />
+                      <Input inputMode="decimal" value={moMeter} onChange={e => setMoMeter(e.target.value)} className="pr-10" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">kWh</span>
                     </div>
                   </div>
@@ -2625,7 +2561,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                       {t("leaseDialog.waterMeter")}
                     </Label>
                     <div className="relative mt-1.5">
-                      <Input inputMode="decimal" value={moWaterMeter} onChange={e => setMoWaterMeter(e.target.value)} className="h-8 text-sm pr-8" placeholder="—" />
+                      <Input inputMode="decimal" value={moWaterMeter} onChange={e => setMoWaterMeter(e.target.value)} className="pr-8" placeholder="—" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none text-xs text-muted-foreground">m³</span>
                     </div>
                   </div>
@@ -2643,13 +2579,13 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                         <div key={k.id} className="grid grid-cols-[auto_1fr_auto] items-center gap-2 px-2 py-1.5 text-sm">
                           <span className="text-xs text-muted-foreground w-12">{k.kind === "badge" ? t("detail.kindBadge") : t("detail.kindKey")}</span>
                           <span className="truncate">{k.label || "—"}</span>
-                          <DateInput className="h-8 text-sm w-[150px]" value={k.returnedDate ?? ""} onChange={value => patchKeyItem(k.id, { returnedDate: value || null })} />
+                          <DateInput value={k.returnedDate ?? ""} onChange={value => patchKeyItem(k.id, { returnedDate: value || null })} />
                         </div>
                       ))}
                     </div>
                   </div>
                 )}
-                <div><Label>{t("common.notes")}</Label><Textarea value={moNotes} onChange={e => setMoNotes(e.target.value)} rows={2} /></div>
+                <FormField label={t("common.notes")}><Textarea value={moNotes} onChange={e => setMoNotes(e.target.value)} rows={2} /></FormField>
               </>
             )}
           </div>
@@ -2663,11 +2599,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
       </Dialog>
 
       {/* Return Sheet */}
-      <Dialog open={canWrite && returnSheetOpen} onOpenChange={setReturnSheetOpen}>
+      <Dialog open={canWrite && showOccupancyOps && returnSheetOpen} onOpenChange={next => { if (!returnSaving) setReturnSheetOpen(next); }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{t("leaseDialog.returnStatus")}</DialogTitle></DialogHeader>
           <div className="space-y-4 mt-4">
-            <div><Label>{t("table.status")}</Label>
+            <FormField label={t("table.status")}>
               <Select value={retStatus} onValueChange={v => setRetStatus(v as ReturnStatus)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -2676,12 +2612,12 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   <SelectItem value="completed">{t("status.completed")}</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("common.notes")}</Label><Textarea value={retNotes} onChange={e => setRetNotes(e.target.value)} rows={2} /></div>
+            </FormField>
+            <FormField label={t("common.notes")}><Textarea value={retNotes} onChange={e => setRetNotes(e.target.value)} rows={2} /></FormField>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setReturnSheetOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={handleSaveReturn}>{t("action.save")}</Button>
+            <Button disabled={returnSaving} variant="outline" onClick={() => setReturnSheetOpen(false)}>{t("action.cancel")}</Button>
+            <Button disabled={returnSaving} onClick={handleSaveReturn}>{t("action.save")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2711,10 +2647,11 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           <DialogHeader><DialogTitle>{t("lease.endDialog.title")}</DialogTitle></DialogHeader>
           <p className="text-xs text-muted-foreground">{t("lease.endDialog.description")}</p>
           <div className="space-y-3 mt-3">
-            <div><Label>{t("lease.endDialog.endDate")}</Label><DateInput value={endDateInput} onChange={setEndDateInput} max={todayIso} /></div>
-            {closureReceivablesWarning(endDateInput)}
-            <div>
-              <Label>{t("lease.endDialog.reason")}</Label>
+            <FormField label={t("lease.endDialog.endDate")} error={closureDateError(endDateInput)}>
+              <DateInput value={endDateInput} onChange={setEndDateInput} max={todayIso} />
+            </FormField>
+            <LeaseClosureWarnings lease={lease} endDate={endDateInput} />
+            <FormField label={t("lease.endDialog.reason")}>
               <Select value={endReasonInput} onValueChange={v => setEndReasonInput(v as LeaseEndReason)}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -2724,8 +2661,8 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
                   <SelectItem value="other">{t("lease.endReason.other")}</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("lease.endDialog.notes")}</Label><Textarea value={endNotesInput} onChange={e => setEndNotesInput(e.target.value)} rows={2} /></div>
+            </FormField>
+            <FormField label={t("lease.endDialog.notes")}><Textarea value={endNotesInput} onChange={e => setEndNotesInput(e.target.value)} rows={2} /></FormField>
             <div className="flex items-center justify-between">
               <Label className="text-sm">{t("lease.endDialog.freeUnit")}</Label>
               <Switch checked={endFreeUnit} onCheckedChange={setEndFreeUnit} />
@@ -2733,7 +2670,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setEndDialogOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={() => void performEndLease()} disabled={!endDateInput || closingLease}>{t("lease.endDialog.confirm")}</Button>
+            <Button onClick={() => void performEndLease()} disabled={!endDateInput || !!closureDateError(endDateInput) || closingLease}>{t("lease.endDialog.confirm")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2744,13 +2681,14 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           <DialogHeader><DialogTitle>{t("lease.terminateDialog.title")}</DialogTitle></DialogHeader>
           <p className="text-xs text-muted-foreground">{t("lease.terminateDialog.description")}</p>
           <div className="space-y-3 mt-3">
-            <div><Label>{t("lease.terminateDialog.endDate")}</Label><DateInput value={termDateInput} onChange={setTermDateInput} max={todayIso} /></div>
-            {closureReceivablesWarning(termDateInput)}
-            <div>
-              <Label>{t("lease.terminateDialog.reason")}</Label>
+            <FormField label={t("lease.terminateDialog.endDate")} error={closureDateError(termDateInput)}>
+              <DateInput value={termDateInput} onChange={setTermDateInput} max={todayIso} />
+            </FormField>
+            <LeaseClosureWarnings lease={lease} endDate={termDateInput} />
+            <FormField label={t("lease.terminateDialog.reason")}>
               <Textarea value={termReasonInput} onChange={e => setTermReasonInput(e.target.value)} rows={2} placeholder={t("lease.terminateDialog.reasonPlaceholder")} />
-            </div>
-            <div><Label>{t("lease.terminateDialog.notes")}</Label><Textarea value={termNotesInput} onChange={e => setTermNotesInput(e.target.value)} rows={2} /></div>
+            </FormField>
+            <FormField label={t("lease.terminateDialog.notes")}><Textarea value={termNotesInput} onChange={e => setTermNotesInput(e.target.value)} rows={2} /></FormField>
             <div className="flex items-center justify-between">
               <Label className="text-sm">{t("lease.terminateDialog.freeUnit")}</Label>
               <Switch checked={termFreeUnit} onCheckedChange={setTermFreeUnit} />
@@ -2758,7 +2696,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setTermDialogOpen(false)}>{t("action.cancel")}</Button>
-            <Button variant="destructive" onClick={() => void performTerminate()} disabled={!termDateInput || !termReasonInput.trim() || closingLease}>{t("lease.terminateDialog.confirm")}</Button>
+            <Button variant="destructive" onClick={() => void performTerminate()} disabled={!termDateInput || !!closureDateError(termDateInput) || !termReasonInput.trim() || closingLease}>{t("lease.terminateDialog.confirm")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -2773,7 +2711,7 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
               <Label>{t("lease.renewDialog.currentEndDate")}</Label>
               <p className="text-sm font-medium text-foreground">{formatDate(lease.endDate, locale)}</p>
             </div>
-            <div><Label>{t("lease.renewDialog.newEndDate")}</Label><DateInput value={renewNewEndDate} onChange={setRenewNewEndDate} min={lease.preNoticeEndDate && lease.preNoticeEndDate > lease.endDate ? lease.preNoticeEndDate : lease.endDate} /></div>
+            <FormField label={t("lease.renewDialog.newEndDate")}><DateInput value={renewNewEndDate} onChange={setRenewNewEndDate} min={lease.preNoticeEndDate && lease.preNoticeEndDate > lease.endDate ? lease.preNoticeEndDate : lease.endDate} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setRenewDialogOpen(false)}>{t("action.cancel")}</Button>
@@ -2796,10 +2734,9 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-3 mt-2">
-            <div>
-              <Label>{t("leases.signedDate")}</Label>
+            <FormField label={t("leases.signedDate")}>
               <DateInput disabled={signSaving} value={signDateInput} onChange={setSignDateInput} />
-            </div>
+            </FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" disabled={signSaving} onClick={() => setSignDialogOpen(false)}>{t("action.cancel")}</Button>
@@ -2835,24 +2772,20 @@ function LeaseDetailContent({ lease }: { lease: Lease }) {
             <DialogTitle>{payerEditingId ? t("lease.editPayer") : t("lease.addPayer")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
-            <div>
-              <Label htmlFor="payer-name">{t("lease.payerName")} *</Label>
+            <FormField htmlFor="payer-name" label={t("lease.payerName")} required>
               <Input id="payer-name" value={payerName} onChange={e => setPayerName(e.target.value)} placeholder={t("lease.payerNamePlaceholder")} />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label htmlFor="payer-iban">{t("lease.payerIban")}</Label>
+            </FormField>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <FormField htmlFor="payer-iban" label={t("lease.payerIban")}>
                 <Input id="payer-iban" value={payerIban} onChange={e => setPayerIban(e.target.value)} className="font-mono" placeholder="FR76 …" />
-              </div>
-              <div>
-                <Label htmlFor="payer-bic">{t("lease.payerBic")}</Label>
+              </FormField>
+              <FormField htmlFor="payer-bic" label={t("lease.payerBic")}>
                 <Input id="payer-bic" value={payerBic} onChange={e => setPayerBic(e.target.value)} className="font-mono" />
-              </div>
+              </FormField>
             </div>
-            <div>
-              <Label htmlFor="payer-notes">{t("lease.payerNotes")}</Label>
+            <FormField htmlFor="payer-notes" label={t("lease.payerNotes")}>
               <Input id="payer-notes" value={payerNotes} onChange={e => setPayerNotes(e.target.value)} placeholder={t("lease.payerNotesPlaceholder")} />
-            </div>
+            </FormField>
             <div className="flex items-center justify-between rounded border p-2">
               <Label htmlFor="payer-default" className="text-sm font-normal">{t("lease.payerDefault")}</Label>
               <Switch id="payer-default" checked={payerIsDefault} onCheckedChange={setPayerIsDefault} />

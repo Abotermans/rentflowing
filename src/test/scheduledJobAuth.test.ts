@@ -45,17 +45,19 @@ describe("scheduled Edge Function routes", () => {
     },
   );
 
-  it("does not bill on old terms after a scheduled amendment fails", async () => {
+  it("passes the blocked leases into billing and reports partial work before recording job health", async () => {
     const source = await readFile(new URL("../../supabase/functions/advance-receivables/index.ts", import.meta.url), "utf8");
     const amendmentRun = source.indexOf("const amendments = await runDueAmendmentJob(");
-    const incompleteGuard = source.indexOf("if (amendments.incompleteAmendmentIds.length > 0)");
-    const stop = source.indexOf("return json(409, { businessInstant: businessInstant.toISOString(), amendments });");
-    const lifecycleRun = source.indexOf("const lifecycle: DatabaseRow[] = [];");
     const billingRun = source.indexOf("const result = await runDueReceivableJob(");
+    const quarantine = source.indexOf("blockedLeaseIds: amendments.blockedLeaseIds");
+    const commit = source.indexOf('admin.rpc("apply_due_lease_schedule"');
+    const partial = source.indexOf("return json(409,");
     expect(amendmentRun).toBeGreaterThan(-1);
-    expect(incompleteGuard).toBeGreaterThan(amendmentRun);
-    expect(stop).toBeGreaterThan(incompleteGuard);
-    expect(lifecycleRun).toBeGreaterThan(stop);
-    expect(billingRun).toBeGreaterThan(lifecycleRun);
+    expect(billingRun).toBeGreaterThan(amendmentRun);
+    expect(quarantine).toBeGreaterThan(billingRun);
+    expect(commit).toBeGreaterThan(quarantine);
+    expect(partial).toBeGreaterThan(commit);
+    expect(source.indexOf('admin.from("scheduled_job_health")')).toBeGreaterThan(partial);
+    expect(source).not.toContain("advance_due_lease_lifecycle_for_zone");
   });
 });

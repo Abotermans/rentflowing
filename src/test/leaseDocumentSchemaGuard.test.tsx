@@ -132,6 +132,6 @@ describe("lease document schema guard", () => {
     });
     expect(screen.getByText("Second lease document")).toBeInTheDocument();
     expect(screen.queryByText("First lease document")).not.toBeInTheDocument();
-    expect(onDocumentsChanged).toHaveBeenCalledTimes(1);
+    expect(onDocumentsChanged).not.toHaveBeenCalled();
   });
 });

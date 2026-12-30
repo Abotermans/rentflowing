@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Lease, LeaseUnitAssignment, Unit } from "@/types";
 import type { ReceivableItem } from "@/types/receivables";
-import { expectedScheduledCycleAmount, getReceivableUnitAttribution, receivableAmountForUnit } from "@/lib/receivableUnitAttribution";
+import { expectedScheduledCycleAmount, getReceivableUnitAttribution, receivableAmountForUnit, splitReceivableAmount } from "@/lib/receivableUnitAttribution";
 import { generateLeaseReceivables } from "@/lib/leaseReceivables";
 
 const units = [
@@ -44,6 +44,18 @@ describe("lease receivable unit attribution", () => {
     expect(receivableAmountForUnit(receivable, 1000, "parking", context)).toBe(100);
     expect(receivableAmountForUnit(receivable, 0.01, "apartment", context)).toBe(0.01);
     expect(receivableAmountForUnit(receivable, 0.01, "parking", context)).toBe(0);
+  });
+
+  it("never takes a cent away from a unit as payments increase", () => {
+    const shares = [5, 3, 1].map((weight, i) => ({ unitId: String(i), weight }));
+    let prior = [0, 0, 0];
+    for (let cents = 0; cents <= 900; cents++) {
+      const received = splitReceivableAmount({ kind: "split", expected: 9, shares }, cents / 100);
+      expect(received.every((value, i) => value >= prior[i])).toBe(true);
+      expect(received.reduce((sum, amount) => sum + Math.round(amount * 100), 0)).toBe(cents);
+      prior = received;
+    }
+    expect(prior).toEqual([5, 3, 1]);
   });
 
   it("uses the charge shares independently of rent shares", () => {

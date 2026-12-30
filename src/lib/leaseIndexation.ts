@@ -1,5 +1,5 @@
 import type { Lease, LeaseUnitAssignment } from "../types/index.ts";
-import { distributeMoneyByWeights } from "./money.ts";
+import { distributeMoneyByWeights, roundMoney } from "./money.ts";
 import { Decimal } from "./decimal.ts";
 
 export type IndexationRoundingMode = NonNullable<Lease["indexationRoundingMode"]>;
@@ -121,7 +121,8 @@ export function getCurrentUnitRentShares(
   if (new Set(unitIds).size !== unitIds.length || weights.some(weight => weight === null || !Number.isFinite(weight) || weight < 0)) return null;
   const shares = weights as number[];
   const totalBaseRent = shares.reduce((total, share) => total.plus(share), new Decimal(0));
-  if (!totalBaseRent.eq(lease.monthlyRent)) return null;
+  // Dated terms can be a floating-point sum of several cent-denominated shares.
+  if (!totalBaseRent.eq(roundMoney(lease.monthlyRent))) return null;
   if (totalBaseRent.isZero()) return new Map(unitIds.map(unitId => [unitId, 0]));
   const amounts = distributeMoneyByWeights(getIndexedMonthlyRent(lease, asOfDate), shares);
   return new Map(unitIds.map((unitId, index) => [unitId, amounts[index]]));

@@ -11,7 +11,10 @@ export interface DueReceivableStore {
   listUnits: (unitIds: string[]) => Promise<DatabaseRow[]>;
   listAmendments: (leaseIds: string[]) => Promise<DatabaseRow[]>;
   listChanges: (amendmentIds: string[]) => Promise<DatabaseRow[]>;
-  insert: (portfolioId: string, rows: DatabaseRow[]) => Promise<number>;
+  blockedLeaseIds?: readonly string[];
+  insert: (portfolioId: string, rows: DatabaseRow[], context: {
+    lease: DatabaseRow; businessDate: string;
+  }) => Promise<number>;
 }
 
 export interface DueReceivableJobResult {
@@ -19,10 +22,10 @@ export interface DueReceivableJobResult {
   rowsGenerated: number;
   rowsInserted: number;
   incompleteLeaseIds: string[];
+  incompletePortfolioIds?: string[];
 }
 
 const PAGE_SIZE = 50;
-const INSERT_BATCH_SIZE = 500;
 
 export const isValidBusinessDate = isISOCalendarDate;
 
@@ -64,100 +67,124 @@ export async function runDueReceivableJob(
     leasesExamined: 0, rowsGenerated: 0, rowsInserted: 0, incompleteLeaseIds: [],
   };
 
+  const blocked = new Set(store.blockedLeaseIds);
+  result.incompleteLeaseIds.push(...blocked);
+  let firstStoreError: unknown;
+  let confirmed = 0;
+
+  async function processPortfolio(portfolio: DatabaseRow, portfolioId: string) {
+    const leadDays = Number(portfolio.receivable_lead_days ?? 15);
+    if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > 120) {
+      throw new Error(`Invalid receivable lead time for portfolio ${portfolioId}.`);
+    }
+    for (let leaseCursor: string | null = null; ;) {
+      const page = await store.listLeases(portfolioId, leaseCursor, PAGE_SIZE);
+      if (page.length === 0) break;
+      if (page.length > PAGE_SIZE) throw new Error(`Scheduled receivable lease page exceeded its limit for ${portfolioId}.`);
+      leaseCursor = nextPageCursor(page, leaseCursor);
+      result.leasesExamined += page.length;
+      const leases = page.filter(row => !blocked.has(String(row.id)));
+      if (!leases.length) {
+        if (page.length < PAGE_SIZE) break;
+        continue;
+      }
+      const leaseIds = leases.map(row => String(row.id));
+      const propertyIds = [...new Set(leases.map(row => String(row.property_id)))];
+      const [properties, assignments, amendments] = await Promise.all([
+        store.listProperties(propertyIds),
+        store.listAssignments(leaseIds),
+        store.listAmendments(leaseIds),
+      ]);
+      const unitIds = [...new Set(assignments.map(row => String(row.unit_id)))];
+      const units = unitIds.length > 0 ? await store.listUnits(unitIds) : [];
+      const changes = amendments.length > 0
+        ? await store.listChanges(amendments.map(row => String(row.id)))
+        : [];
+      const propertyById = new Map(properties.map(row => [String(row.id), row]));
+      const unitById = new Map(units.map(row => [String(row.id), row]));
+      for (const lease of leases) {
+        const leaseId = String(lease.id);
+        try {
+          const property = propertyById.get(String(lease.property_id));
+          const propertyDate = property && dateForProperty ? dateForProperty(property) : businessDate;
+          if (!isValidBusinessDate(propertyDate)) {
+            throw new Error(`Invalid business date for property ${String(lease.property_id)}.`);
+          }
+          const leaseAssignments = assignments.filter(row => row.lease_id === leaseId);
+          const tenantIds = Array.isArray(lease.tenant_ids) ? lease.tenant_ids : [];
+          const coverageDate = lease.end_date && String(lease.end_date) < propertyDate
+            ? String(lease.end_date)
+            : String(lease.start_date) > propertyDate ? String(lease.start_date) : propertyDate;
+          const hasCurrentMainAssignment = leaseAssignments.some(row => {
+            const unit = unitById.get(String(row.unit_id));
+            return unit?.property_id === lease.property_id && unit?.portfolio_id === portfolioId
+              && ["apartment", "studio", "office", "house", "commercial-unit"].includes(String(unit.unit_type))
+              && String(row.start_date) <= coverageDate
+              && (!row.end_date || String(row.end_date) >= coverageDate);
+          });
+          if (!property || property.portfolio_id !== portfolioId || !hasCurrentMainAssignment ||
+              !(lease.billing_tenant_id || tenantIds[0])) {
+            result.incompleteLeaseIds.push(leaseId);
+            continue;
+          }
+          const leaseAmendments = amendments.filter(row => row.lease_id === leaseId);
+          const amendmentIds = new Set(leaseAmendments.map(row => row.id));
+          const generated = generateServerScheduleResult({
+            lease,
+            assignments: leaseAssignments,
+            units,
+            amendments: leaseAmendments,
+            changes: changes.filter(row => amendmentIds.has(row.amendment_id)),
+            currencyCode: String(property.currency_code),
+            leadDays,
+            businessDate: propertyDate,
+            genId,
+          });
+          if (generated.unassignedCycleStarts.length > 0) {
+            result.incompleteLeaseIds.push(leaseId);
+            console.error(`Due receivable schedule for lease ${leaseId} has no main unit assignment for cycles: ${generated.unassignedCycleStarts.join(", ")}`);
+            continue;
+          }
+          result.rowsGenerated += generated.receivables.length;
+          const rows = generated.receivables.map(item => toServerReceivableRow(item, portfolioId));
+          try {
+            const inserted = await store.insert(portfolioId, rows, { lease, businessDate: propertyDate });
+            if (!Number.isInteger(inserted) || inserted < 0 || inserted > rows.length) {
+              throw new Error(`Invalid receivable insertion count for portfolio ${portfolioId}.`);
+            }
+            result.rowsInserted += inserted;
+            confirmed += 1;
+          } catch (error) {
+            firstStoreError ??= error;
+            throw error;
+          }
+        } catch (error) {
+          result.incompleteLeaseIds.push(leaseId);
+          console.error(`Due receivable schedule for lease ${leaseId} failed`, error);
+        }
+      }
+      if (page.length < PAGE_SIZE) break;
+    }
+  }
+
   for (let portfolioCursor: string | null = null; ;) {
     const portfolios = await store.listPortfolios(portfolioCursor, PAGE_SIZE);
     if (portfolios.length > PAGE_SIZE) throw new Error("Scheduled receivable portfolio page exceeded its limit.");
     if (portfolios.length > 0) portfolioCursor = nextPageCursor(portfolios, portfolioCursor);
     for (const portfolio of portfolios) {
       const portfolioId = String(portfolio.id);
-      const leadDays = Number(portfolio.receivable_lead_days ?? 15);
-      if (!Number.isInteger(leadDays) || leadDays < 0 || leadDays > 120) {
-        throw new Error(`Invalid receivable lead time for portfolio ${portfolioId}.`);
-      }
-      for (let leaseCursor: string | null = null; ;) {
-        const leases = await store.listLeases(portfolioId, leaseCursor, PAGE_SIZE);
-        if (leases.length === 0) break;
-        if (leases.length > PAGE_SIZE) throw new Error(`Scheduled receivable lease page exceeded its limit for ${portfolioId}.`);
-        leaseCursor = nextPageCursor(leases, leaseCursor);
-        result.leasesExamined += leases.length;
-        const leaseIds = leases.map(row => String(row.id));
-        const propertyIds = [...new Set(leases.map(row => String(row.property_id)))];
-        const [properties, assignments, amendments] = await Promise.all([
-          store.listProperties(propertyIds),
-          store.listAssignments(leaseIds),
-          store.listAmendments(leaseIds),
-        ]);
-        const unitIds = [...new Set(assignments.map(row => String(row.unit_id)))];
-        const units = unitIds.length > 0 ? await store.listUnits(unitIds) : [];
-        const changes = amendments.length > 0
-          ? await store.listChanges(amendments.map(row => String(row.id)))
-          : [];
-        const propertyById = new Map(properties.map(row => [String(row.id), row]));
-        const unitById = new Map(units.map(row => [String(row.id), row]));
-        const rows: DatabaseRow[] = [];
-        for (const lease of leases) {
-          const leaseId = String(lease.id);
-          try {
-            const property = propertyById.get(String(lease.property_id));
-            const propertyDate = property && dateForProperty ? dateForProperty(property) : businessDate;
-            if (!isValidBusinessDate(propertyDate)) {
-              throw new Error(`Invalid business date for property ${String(lease.property_id)}.`);
-            }
-            const leaseAssignments = assignments.filter(row => row.lease_id === leaseId);
-            const tenantIds = Array.isArray(lease.tenant_ids) ? lease.tenant_ids : [];
-            const coverageDate = String(lease.start_date) > propertyDate
-              ? String(lease.start_date)
-              : propertyDate;
-            const hasCurrentMainAssignment = leaseAssignments.some(row => {
-              const unit = unitById.get(String(row.unit_id));
-              return unit?.property_id === lease.property_id && unit?.portfolio_id === portfolioId
-                && ["apartment", "studio", "office", "house", "commercial-unit"].includes(String(unit.unit_type))
-                && String(row.start_date) <= coverageDate
-                && (!row.end_date || String(row.end_date) >= coverageDate);
-            });
-            if (!property || property.portfolio_id !== portfolioId || !hasCurrentMainAssignment ||
-                !(lease.billing_tenant_id || tenantIds[0])) {
-              result.incompleteLeaseIds.push(leaseId);
-              continue;
-            }
-            const leaseAmendments = amendments.filter(row => row.lease_id === leaseId);
-            const amendmentIds = new Set(leaseAmendments.map(row => row.id));
-            const generated = generateServerScheduleResult({
-              lease,
-              assignments: leaseAssignments,
-              units,
-              amendments: leaseAmendments,
-              changes: changes.filter(row => amendmentIds.has(row.amendment_id)),
-              currencyCode: String(property.currency_code),
-              leadDays,
-              businessDate: propertyDate,
-              genId,
-            });
-            if (generated.unassignedCycleStarts.length > 0) {
-              result.incompleteLeaseIds.push(leaseId);
-              console.error(`Due receivable schedule for lease ${leaseId} has no main unit assignment for cycles: ${generated.unassignedCycleStarts.join(", ")}`);
-              continue;
-            }
-            result.rowsGenerated += generated.receivables.length;
-            rows.push(...generated.receivables.map(item => toServerReceivableRow(item, portfolioId)));
-          } catch (error) {
-            result.incompleteLeaseIds.push(leaseId);
-            console.error(`Due receivable schedule for lease ${leaseId} failed`, error);
-          }
-        }
-        for (let offset = 0; offset < rows.length; offset += INSERT_BATCH_SIZE) {
-          const batch = rows.slice(offset, offset + INSERT_BATCH_SIZE);
-          const inserted = await store.insert(portfolioId, batch);
-          if (!Number.isInteger(inserted) || inserted < 0 || inserted > batch.length) {
-            throw new Error(`Invalid receivable insertion count for portfolio ${portfolioId}.`);
-          }
-          result.rowsInserted += inserted;
-        }
-        if (leases.length < PAGE_SIZE) break;
+      try {
+        await processPortfolio(portfolio, portfolioId);
+      } catch (error) {
+        firstStoreError ??= error;
+        (result.incompletePortfolioIds ??= []).push(portfolioId);
+        console.error(`Scheduled portfolio ${portfolioId} failed`, error);
       }
     }
     if (portfolios.length < PAGE_SIZE) break;
   }
+  // A storage outage must still fail loudly; partial progress is reported for retry.
+  if (firstStoreError && !confirmed) throw firstStoreError;
 
   return result;
 }

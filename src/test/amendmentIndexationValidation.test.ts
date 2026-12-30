@@ -26,6 +26,16 @@ function codes(newValue: unknown): string[] {
 }
 
 describe("amendment indexation validation", () => {
+  it("identifies each missing index at the anniversary for inline feedback", () => {
+    const change = {
+      amendmentId: amendment.id, fieldName: "indexationSettings",
+      newValue: { indexationEnabled: true, indexationBaseDate: "2025-06-15", indexationBaseIndex: null, indexationCurrentIndex: null },
+    } as LeaseAmendmentChange;
+    const result = validateAmendment(amendment, [change], state, amendment.effectiveDate);
+    expect(result.blockers.filter(issue => issue.code === "AMD_INVALID_INDEXATION").map(issue => issue.field))
+      .toEqual(["indexationBaseIndex", "indexationCurrentIndex"]);
+  });
+
   it("rejects malformed settings and nonnumeric index values", () => {
     for (const value of [null, [], {}, { indexationEnabled: "yes" },
       { indexationEnabled: true, indexationBaseIndex: "bad" },

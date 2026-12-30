@@ -55,13 +55,14 @@ export function MultiSelectFilter({
       <div className="relative inline-flex max-w-full">
         <PopoverTrigger asChild>
           <Button
+            type="button"
             variant="outline"
             role="combobox"
             aria-label={count > 0 ? `${label} (${count})` : label}
             aria-expanded={open}
             className={cn(
-              "h-9 justify-between gap-2 px-3 font-normal",
-              count > 0 && "border-primary/50 pr-10",
+              "w-fit max-w-full justify-between gap-3 px-3 font-normal",
+              count > 0 && "border-primary/50 bg-accent text-accent-foreground pr-10",
               className,
             )}
           >
@@ -74,7 +75,7 @@ export function MultiSelectFilter({
                 </span>
               ) : null}
             </span>
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+            <ChevronDown className="h-4 w-4 shrink-0 opacity-50" />
           </Button>
         </PopoverTrigger>
         {count > 0 && (
@@ -89,24 +90,24 @@ export function MultiSelectFilter({
           </button>
         )}
       </div>
-      <PopoverContent className="w-64 p-0" align="start">
+      <PopoverContent className="w-64 max-w-[calc(100vw-2rem)] p-0" align="start">
         <Command>
           {searchable ? (
-            <CommandInput placeholder={searchPlaceholder ?? t("filter.search")} className="h-9" />
+            <CommandInput aria-label={searchPlaceholder ?? t("filter.search")} placeholder={searchPlaceholder ?? t("filter.search")} className="h-9" />
           ) : null}
-          <CommandList className="max-h-72">
+          <CommandList className="max-h-[min(18rem,calc(var(--radix-popover-content-available-height)-3rem))]">
             <CommandEmpty>{emptyText ?? t("filter.noResults")}</CommandEmpty>
             <div className="flex items-center justify-between border-b px-2 py-1.5 text-xs text-muted-foreground">
               <button
                 type="button"
-                className="hover:text-foreground"
+                className="min-h-8 rounded px-1 hover:text-foreground"
                 onClick={() => onChange(options.map(o => o.value))}
               >
                 {t("filter.selectAll")}
               </button>
               <button
                 type="button"
-                className="hover:text-foreground disabled:opacity-50"
+                className="min-h-8 rounded px-1 hover:text-foreground disabled:opacity-50"
                 onClick={() => onChange([])}
                 disabled={count === 0}
               >
@@ -120,6 +121,8 @@ export function MultiSelectFilter({
                 return (
                   <CommandItem
                     key={opt.value}
+                    aria-label={opt.label}
+                    aria-checked={checked}
                     value={`${opt.label} ${opt.value}`}
                     onSelect={() => toggle(opt.value)}
                     className={cn("flex items-center gap-2 cursor-pointer", checked && "text-primary")}
@@ -135,7 +138,7 @@ export function MultiSelectFilter({
                     {OptIcon ? (
                       <OptIcon className={cn("h-3.5 w-3.5 shrink-0", checked ? "text-current" : "text-muted-foreground", !checked && opt.iconClassName)} />
                     ) : null}
-                    <span className="min-w-0 truncate">{opt.content ?? opt.label}</span>
+                    <span className="min-w-0 break-words">{opt.content ?? opt.label}</span>
                   </CommandItem>
                 );
               })}

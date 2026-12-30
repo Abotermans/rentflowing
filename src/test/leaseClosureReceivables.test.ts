@@ -28,6 +28,14 @@ const receivable = (overrides: Partial<ReceivableItem> = {}): ReceivableItem => 
 });
 
 describe("lease closure receivable review", () => {
+  it("retains late payment dates for service through the final day, including protected payments", () => {
+    const bill = receivable({ periodMonth: "2026-04", dueDate: "2026-04-20", cycleEndDate: "2026-04-10" });
+    expect(getLeaseClosureReceivablesToReview([bill], "lease-1", "2026-04-10", new Set([bill.id])))
+      .toEqual({ crossingCycles: [], unknownCycleEnds: [], protectedFuture: [] });
+    expect(getLeaseClosureReceivablesToReview([bill], "lease-1", "2026-04-05").crossingCycles)
+      .toEqual([bill]);
+  });
+
   it("flags billed cycles that extend beyond the closure, including paid rows", () => {
     const crossing = receivable({ status: "paid", allocatedAmount: 600, outstandingAmount: 0 });
     const result = getLeaseClosureReceivablesToReview([crossing], "lease-1", "2026-03-31");

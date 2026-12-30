@@ -1,3 +1,8 @@
+import { formatPercent } from "@/lib/formatters";
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAppData } from "@/context/AppContext";
@@ -5,15 +10,15 @@ import { useSettings } from "@/context/SettingsContext";
 import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { MultiSelectFilter } from "@/components/ui/multi-select-filter";
 import { PROPERTY_ICON, COST_NATURE_ICONS, RECOVERY_TYPE_ICONS } from "@/lib/filterIcons";
-import { Tag, Shield } from "lucide-react";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tag, Shield, Banknote } from "lucide-react";
+import { CostPaymentDialog } from "@/components/costs/CostPaymentDialog";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DeleteDialog } from "@/components/shared/DeleteDialog";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { Receipt, Plus, Search, Pencil, Trash2 } from "lucide-react";
+import { Receipt, Pencil, Trash2 } from "lucide-react";
 import { formatCurrency, formatDate } from "@/lib/formatters";
 import {
   CostEntry, CostFrequency, CostNature, RecoveryType, CostEntryStatus,
@@ -25,7 +30,7 @@ import { usePagination } from "@/hooks/use-pagination";
 import { TablePagination } from "@/components/common/TablePagination";
 import type { TranslationKey } from "@/i18n/translations";
 import { CostEntryDialog } from "@/components/costs/CostEntryDialog";
-import { getManagedOwnershipShare } from "@/lib/propertyOwnership";
+import { costOwnershipKey, getEffectivePropertyCostAmount, getManagedOwnershipShare, savedCostBasis } from "@/lib/propertyOwnership";
 import { defaultPeriod } from "@/lib/profitability";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useBusinessNow } from "@/hooks/use-business-now";
@@ -56,6 +61,7 @@ export default function CostEntries() {
   const [filterRecovery, setFilterRecovery] = useState<string[]>([]);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<CostEntry | null>(null);
+  const [paying, setPaying] = useState("");
 
   type ESortKey = "label" | "category" | "nature" | "property" | "unit" | "frequency" | "amount" | "recovery" | "period" | "status";
   const { sort, toggle } = useTableSort<ESortKey>();
@@ -97,10 +103,7 @@ export default function CostEntries() {
   };
 
   const filtered = costEntries.filter(e => {
-    if (search) {
-      const s = search.toLowerCase();
-      if (!e.label.toLowerCase().includes(s) && !e.vendorName.toLowerCase().includes(s)) return false;
-    }
+    if (!matchesRecord(search, e.label, e.vendorName, getPropertyById(e.propertyId)?.name)) return false;
     if (filterProperty.length > 0 && !filterProperty.includes(e.propertyId)) return false;
     if (filterNature.length > 0) {
       const cat = getCostCategoryById(e.categoryId);
@@ -132,19 +135,9 @@ export default function CostEntries() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("costs.entries")}</h1>
-          <p className="page-description">{t("costs.entriesSubtitle")}</p>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-1" />{t("costs.addEntry")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("costs.entries")} description={t("costs.entriesSubtitle")}
+        search={search} onSearch={setSearch}
+        action={t("costs.addEntry")} onAdd={canWrite ? openAdd : undefined} />
 
       {/* Filters */}
       <div className="flex flex-wrap gap-3 items-end">
@@ -178,10 +171,17 @@ export default function CostEntries() {
       {/* Table */}
       <Card>
         <CardContent className="p-0">
-          {filtered.length === 0 ? (
+          {!filtered.length && costEntries.length > 0 ? (
+            <NoResults onReset={() => {
+              setSearch("");
+              setFilterProperty([]);
+              setFilterNature([]);
+              setFilterRecovery([]);
+            }} />
+          ) : filtered.length === 0 ? (
             <EmptyState icon={Receipt} title={t("costs.noEntries")} description={t("costs.noEntriesDesc")} />
           ) : (
-            <Table>
+            <RecordTable summary={["label", "status", "property", "amount"]}>
               <TableHeader>
                 <TableRow>
                   <SortableTableHead sortKey="label" sort={sort} onSort={toggle}>{t("costs.label")}</SortableTableHead>
@@ -201,6 +201,8 @@ export default function CostEntries() {
                 {pageItems.map(e => {
                   const cat = getCostCategoryById(e.categoryId);
                   const prop = getPropertyById(e.propertyId);
+                  const rule = e.allocationRuleId ? getAllocationRuleById(e.allocationRuleId) : undefined;
+                  const basis = savedCostBasis(e);
                   const unit = e.unitId ? getUnitById(e.unitId) : null;
                   return (
                     <TableRow key={e.id}>
@@ -216,18 +218,20 @@ export default function CostEntries() {
                           {e.recognitionMode === "amortized" && (
                             <span className="text-xs text-muted-foreground">
                               {t("costs.recognizedLast12Months")}: {formatCurrency(recognizeCostAmountForPeriod(
-                                e, e.amount,
+                                e, getEffectivePropertyCostAmount(e, prop, units, rule),
                                 defaultPeriod(propertyBusinessDateISO(
                                   properties.find(property => property.id === e.propertyId), businessNow,
                                 )),
                               ), e.currencyCode, prop?.locale ?? locale)}
                             </span>
                           )}
-                          {!e.unitId && prop?.isPartiallyOwned && (
+                          {!e.unitId && prop && (basis?.partial ?? prop.isPartiallyOwned) && (
                             <span className="text-xs text-muted-foreground">
                               {t("costs.partialOwnershipListNote").replace(
                                 "{percent}",
-                                (getManagedOwnershipShare(prop, units, prop.id).ratio * 100).toFixed(2),
+                                formatPercent(basis ? (basis.base && basis.ownedShares != null
+                                  ? basis.ownedShares / basis.base : basis.ownerCents / basis.invoiceCents) :
+                                  getManagedOwnershipShare(prop, units, prop.id, costOwnershipKey(rule)).ratio, locale, 2),
                               )}
                             </span>
                           )}
@@ -238,13 +242,18 @@ export default function CostEntries() {
                       </TableCell>
                       <TableCell className="text-muted-foreground whitespace-nowrap">
                         {e.recognitionMode === "amortized" && e.amortizationStartDate && e.amortizationEndDate
-                          ? `${formatDate(e.startDate)} · amortized ${formatDate(e.amortizationStartDate)} – ${formatDate(e.amortizationEndDate)}`
+                          ? `${formatDate(e.startDate)} · ${t("costRecognition.amortized")} ${formatDate(e.amortizationStartDate)} – ${formatDate(e.amortizationEndDate)}`
                           : `${formatDate(e.startDate)} – ${e.endDate ? formatDate(e.endDate) : "—"}`}
                       </TableCell>
                       <TableCell><StatusBadge status={(e.status || "active") as CostEntryStatus} /></TableCell>
                       {canWrite && <TableCell>
                         <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${e.label}`} title={`Edit ${e.label}`} onClick={() => openEdit(e)}>
+                          {["active","closed"].includes(e.status)&&e.recoveryType!=="informational"&&<Button
+                            variant="ghost" size="icon" onClick={()=>setPaying(e.id)}
+                            title={locale==="fr"?"Décaissements":"Cost payments"} aria-label={(locale==="fr"?"Décaissements : ":"Cost payments: ")+e.label}>
+                            <Banknote className="size-4"/>
+                          </Button>}
+                          <Button variant="ghost" size="icon" aria-label={`Edit ${e.label}`} title={`Edit ${e.label}`} onClick={() => openEdit(e)}>
                             <Pencil className="h-3.5 w-3.5" />
                           </Button>
                           <DeleteDialog
@@ -259,7 +268,7 @@ export default function CostEntries() {
                   );
                 })}
               </TableBody>
-            </Table>
+            </RecordTable>
           )}
           {filtered.length > 0 && (
             <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
@@ -268,6 +277,7 @@ export default function CostEntries() {
       </Card>
 
       <CostEntryDialog open={canWrite && sheetOpen} onOpenChange={setSheetOpen} editing={editing} />
+      {canWrite && paying && <CostPaymentDialog entryId={paying} onClose={()=>setPaying("")}/>}
     </div>
   );
 }

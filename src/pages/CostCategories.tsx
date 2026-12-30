@@ -1,10 +1,14 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState } from "react";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { Coins, Plus, Search, Pencil, Trash2 } from "lucide-react";
+import { Coins, Pencil, Trash2 } from "lucide-react";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -104,10 +108,7 @@ export default function CostCategories() {
   };
 
   const filtered = costCategories.filter(c => {
-    if (search) {
-      const s = search.toLowerCase();
-      if (!c.code.toLowerCase().includes(s) && !c.name.toLowerCase().includes(s)) return false;
-    }
+    if (!matchesRecord(search, c.code, c.name)) return false;
     if (filterNature.length > 0 && !filterNature.includes(c.nature)) return false;
     if (filterScope.length > 0 && !filterScope.includes(c.scope)) return false;
     return true;
@@ -129,19 +130,9 @@ export default function CostCategories() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("costs.categories")}</h1>
-          <p className="page-description">{t("costs.categoriesSubtitle")}</p>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="h-9 min-w-[180px] max-w-[400px] pl-9 sm:w-auto" />
-          </div>
-          {canWrite && <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-1" />{t("costs.addCategory")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("costs.categories")} description={t("costs.categoriesSubtitle")}
+        search={search} onSearch={setSearch}
+        action={t("costs.addCategory")} onAdd={canWrite ? openAdd : undefined} />
 
       {/* Filters */}
       <div className="flex flex-wrap gap-3 items-end">
@@ -168,10 +159,16 @@ export default function CostCategories() {
       {/* Table */}
       <Card>
         <CardContent className="p-0">
-          {filtered.length === 0 ? (
+          {!filtered.length && costCategories.length > 0 ? (
+            <NoResults onReset={() => {
+              setSearch("");
+              setFilterNature([]);
+              setFilterScope([]);
+            }} />
+          ) : filtered.length === 0 ? (
             <EmptyState icon={Coins} title={t("costs.noCategories")} description={t("costs.noCategoriesDesc")} />
           ) : (
-            <Table>
+            <RecordTable summary={["name", "status", "code", "nature"]}>
               <TableHeader>
                 <TableRow>
                   <SortableTableHead sortKey="code" sort={sort} onSort={toggle}>{t("costs.code")}</SortableTableHead>
@@ -196,7 +193,7 @@ export default function CostCategories() {
                     <TableCell><StatusBadge status={c.isActive ? "active" : "inactive"} /></TableCell>
                     {canWrite && <TableCell>
                       <div className="flex gap-1">
-                        <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${c.name}`} title={`Edit ${c.name}`} onClick={() => openEdit(c)}>
+                        <Button variant="ghost" size="icon" aria-label={`Edit ${c.name}`} title={`Edit ${c.name}`} onClick={() => openEdit(c)}>
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
                         <DeleteDialog
@@ -210,7 +207,7 @@ export default function CostCategories() {
                   </TableRow>
                 ))}
               </TableBody>
-            </Table>
+            </RecordTable>
           )}
           {filtered.length > 0 && (
             <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
@@ -231,8 +228,7 @@ export default function CostCategories() {
             <FormField label={t("common.name")} required error={errors.name}>
               <Input value={form.name} aria-invalid={!!errors.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="e.g. Property Tax" />
             </FormField>
-            <div className="space-y-2">
-              <Label>{t("costs.nature")}</Label>
+            <FormField label={t("costs.nature")}>
               <Select value={form.nature} onValueChange={v => setForm({ ...form, nature: v as CostNature })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -241,9 +237,8 @@ export default function CostCategories() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>{t("costs.scope")}</Label>
+            </FormField>
+            <FormField label={t("costs.scope")}>
               <Select value={form.scope} onValueChange={v => setForm({ ...form, scope: v as CostScope })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -252,9 +247,8 @@ export default function CostCategories() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>{t("costs.defaultRecovery")}</Label>
+            </FormField>
+            <FormField label={t("costs.defaultRecovery")}>
               <Select value={form.recoveryTypeDefault} onValueChange={v => setForm({ ...form, recoveryTypeDefault: v as RecoveryType })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -263,9 +257,8 @@ export default function CostCategories() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>Default recognition</Label>
+            </FormField>
+            <FormField label={<>Default recognition</>}>
               <Select value={form.recognitionModeDefault ?? "immediate"} onValueChange={v => setForm({ ...form, recognitionModeDefault: v as CostRecognitionMode })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -274,11 +267,10 @@ export default function CostCategories() {
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>{t("common.description")}</Label>
+            </FormField>
+            <FormField label={t("common.description")}>
               <Textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} rows={3} />
-            </div>
+            </FormField>
             <div className="flex items-center gap-2">
               <Switch checked={form.isActive} onCheckedChange={v => setForm({ ...form, isActive: v })} />
               <Label>{t("status.active")}</Label>

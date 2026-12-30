@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { FormField } from "@/components/shared/FormField";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
 import { validateAmendment } from "@/lib/integrity/amendmentIntegrity";
 import { getCurrentLeaseTerms, isAmendmentEditable, canSchedule, canActivate } from "@/lib/amendments";
+import { useAmendmentFeedback } from "./useAmendmentFeedback";
 import { AmendmentConfirmDialog } from "./AmendmentConfirmDialog";
 import type {
   AmendmentStatus,
@@ -27,12 +29,14 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AlertTriangle, Plus, Minus, X, ChevronDown } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Badge } from "@/components/ui/badge";
+import { StatusPill } from "@/components/shared/StatusBadge";
 import { DateInput } from "@/components/shared/DateInput";
 import type { Lease, RentFormula } from "@/types";
 import type { TranslationKey } from "@/i18n/translations";
 import { parseNoticeText, serializeNotice, type NoticeUnit } from "@/lib/noticePeriod";
 import { formatCurrency } from "@/lib/formatters";
+import { hasContractualCharges } from "@/lib/leasePricing";
+import { leaseDepositInput } from "@/lib/leaseInputs";
 import { getAllRentTiers, getMonthlyRentForMonths } from "@/lib/rentTiers";
 import { useToast } from "@/hooks/use-toast";
 import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
@@ -89,6 +93,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
   const integrityState = useIntegrityState();
   const property = properties.find(candidate => candidate.id === lease.propertyId);
   const currency = property?.currencyCode ?? "EUR";
+  const separateCharges = hasContractualCharges(lease);
+  const unitColumns = separateCharges ? 6 : 5;
   const editable = canWrite && isAmendmentEditable(existing);
   const [confirmAction, setConfirmAction] = useState<"schedule" | "activate" | null>(null);
 
@@ -100,6 +106,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
 
   // Per-type fields
   const [newDeposit, setNewDeposit] = useState("");
+  const deposit = leaseDepositInput(newDeposit);
   const [noticeValue, setNoticeValue] = useState("");
   const [noticeUnit, setNoticeUnit] = useState<"days" | "weeks" | "months" | "years">("months");
   const [clauseSummary, setClauseSummary] = useState("");
@@ -119,8 +126,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
   const [addUnitOpen, setAddUnitOpen] = useState(false);
 
   const currentUnits = useMemo(
-    () => getLeaseAssignedUnits(lease.id, { activeOnly: true }),
-    [getLeaseAssignedUnits, lease.id],
+    () => getLeaseAssignedUnits(lease.id, { activeOnly: true, onDate: effectiveDate || undefined }),
+    [getLeaseAssignedUnits, lease.id, effectiveDate],
   );
   const propertyUnits = useMemo(
     () =>
@@ -259,7 +266,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
         const uid = c.metadata?.unitId;
         if (!uid) continue;
         if (c.fieldName === "unitRentShare") edits[uid] = { ...edits[uid], rentShare: String(c.newValue ?? "") };
-        if (c.fieldName === "unitChargesShare") edits[uid] = { ...edits[uid], chargesShare: String(c.newValue ?? "") };
+        if (separateCharges && c.fieldName === "unitChargesShare") edits[uid] = { ...edits[uid], chargesShare: String(c.newValue ?? "") };
       }
       setEditedShares(edits);
       const endEdits: Record<string, string> = {};
@@ -275,7 +282,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
         return {
           unitId: c.metadata?.unitId ?? "",
           rentShare: String(nv.rentShare ?? ""),
-          chargesShare: String(nv.chargesShare ?? "0"),
+          chargesShare: separateCharges ? String(nv.chargesShare ?? 0) : "0",
           endDate: c.metadata?.endDate ?? "",
         };
       }));
@@ -297,7 +304,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
       setClauseSummary(""); setAmendmentRentFormula(lease.rentFormula || 1); setIndexationDraft(buildIndexationDraft(lease)); setFormulaDraftOpen(false); setFormulaDraft({ durationMonths: "", monthlyRent: "" }); setUnitsToAdd([]); setUnitsToRemove([]); setEditedShares({}); setEditedEndDates({});
       setTenantsToAdd([]); setTenantsToRemove([]);
     }
-  }, [existing, open, lease, getAmendmentChanges]);
+  }, [existing, open, lease, getAmendmentChanges, separateCharges]);
 
   const changesDraft = useMemo<ChangeDraft[]>(() => {
     const out: ChangeDraft[] = [];
@@ -309,8 +316,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
       metadata?: AmendmentChangeMetadata,
     ) => out.push({ fieldName, changeType, oldValue, newValue, metadata });
 
-    if (newDeposit && Number(newDeposit) !== (lease.depositOrGuaranteeAmount ?? 0)) {
-      push("depositAmount", "set", lease.depositOrGuaranteeAmount, Number(newDeposit));
+    if (deposit.amount !== null && deposit.amount !== lease.depositOrGuaranteeAmount) {
+      push("depositAmount", "set", lease.depositOrGuaranteeAmount, deposit.amount);
     }
     const noticeSerialized = serializeNotice(noticeValue, noticeUnit);
     if (noticeSerialized && noticeSerialized !== lease.noticePeriodText) {
@@ -361,7 +368,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
       push("coTenantIds", "remove", lease.coTenantIds, lease.coTenantIds.filter(x => x !== tid), { tenantId: tid });
     }
     return out;
-  }, [newDeposit, noticeValue, noticeUnit, clauseSummary,
+  }, [deposit.amount, noticeValue, noticeUnit, clauseSummary,
       unitsToAdd, unitsToRemove, editedShares, editedEndDates, currentUnits, tenantsToAdd, tenantsToRemove,
       lease, amendmentRentFormula, indexationChanged, indexationDraft]);
 
@@ -418,7 +425,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
     [draftLike, fullChanges, integrityState]);
   const activateGate = useMemo(() => canActivate(draftLike, fullChanges, integrityState, todayISO),
     [draftLike, fullChanges, integrityState, todayISO]);
-  const canSubmit = title.trim().length > 0 && !!effectiveDate;
+  const missingRents = unitsToAdd.filter(row => !row.rentShare.trim());
+  const canSubmit = title.trim().length > 0 && !!effectiveDate && !missingRents.length && !deposit.error;
   const isActive = existing?.status === "active";
 
   const coverageGap = useMemo(() => {
@@ -432,6 +440,13 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
     if (maxNewEnd && maxNewEnd >= effectiveDate) return false;
     return true;
   }, [effectiveDate, editedEndDates, lease, integrityState]);
+
+  const feedback = useAmendmentFeedback(
+    liveValidation,
+    new Set([...currentUnits.map(row => row.unit.id), ...unitsToAdd.map(row => row.unitId)]),
+    coverageGap,
+    missingRents.map(row => row.unitId),
+  );
 
   const save = async (status: AmendmentStatus) => {
     if (!canWrite || !canSubmit) return;
@@ -507,12 +522,13 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
           </Alert>
         )}
 
-        <fieldset disabled={!editable} className="grid grid-cols-2 gap-3 disabled:opacity-70">
-          <div className="col-span-2">
+        {feedback.messages("general")}
+        <fieldset disabled={!editable} className="grid grid-cols-1 gap-3 sm:grid-cols-2 disabled:opacity-70">
+          <div className="sm:col-span-2">
             <Label>{t("amendments.titleField")} *</Label>
-            <Input className="h-8" value={title} onChange={e => setTitle(e.target.value)} />
+            <Input value={title} onChange={e => setTitle(e.target.value)} />
           </div>
-          <div className="col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+          <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
             <div className="space-y-1">
               <div className="flex h-5 items-center gap-1.5">
                 <Label>{t("amendments.effectiveDate")} *</Label>
@@ -525,46 +541,34 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                   </TooltipContent>
                 </Tooltip>
               </div>
-              <div className="flex items-center gap-2">
-                <DateInput className="h-8" value={effectiveDate} onChange={setEffectiveDate} />
-                {(() => {
-                  if (!effectiveDate || effectiveDate >= todayISO) return null;
-                  return (
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <AlertTriangle className="h-4 w-4 text-warning shrink-0 cursor-help" />
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        <p className="text-xs max-w-[280px]">{t("amendments.error.AMD_EFFECTIVE_IN_PAST")}</p>
-                      </TooltipContent>
-                    </Tooltip>
-                  );
-                })()}
-              </div>
+              <DateInput value={effectiveDate} onChange={setEffectiveDate}
+                aria-label={t("amendments.effectiveDate")} {...feedback.fieldProps("effectiveDate")} />
+              {feedback.messages("effectiveDate")}
             </div>
             <div className="space-y-1">
               <div className="flex h-5 items-center">
                 <Label>{t("amendments.signedDate")}</Label>
               </div>
-              <DateInput className="h-8" value={signedDate} onChange={setSignedDate} />
+              <DateInput value={signedDate} onChange={setSignedDate}
+                aria-label={t("amendments.signedDate")} {...feedback.fieldProps("signedDate")} />
+              {feedback.messages("signedDate")}
             </div>
           </div>
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
             <Label>{t("amendments.reason")}</Label>
-            <Input className="h-8" value={reason} onChange={e => setReason(e.target.value)} />
+            <Input value={reason} onChange={e => setReason(e.target.value)} />
           </div>
 
-          <div>
-              <Label>{t("amendments.newDeposit")}</Label>
-              <Input className="h-8" type="number" value={newDeposit} onChange={e => setNewDeposit(e.target.value)} />
-          </div>
+          <FormField label={t("amendments.newDeposit")} error={deposit.error && t(deposit.error)}>
+              <Input inputMode="decimal" value={newDeposit} onChange={e => setNewDeposit(e.target.value)} />
+          </FormField>
           <div>
               <Label>{t("leases.noticePeriod")}</Label>
               <div className="flex gap-2">
-                <Input className="h-8 w-24" type="number" min="0" value={noticeValue}
+                <Input className="w-24" type="number" min="0" value={noticeValue}
                   onChange={e => setNoticeValue(e.target.value)} />
                 <Select value={noticeUnit} onValueChange={(v) => setNoticeUnit(v as NoticeUnit)}>
-                  <SelectTrigger className="h-8 flex-1"><SelectValue /></SelectTrigger>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="days">{t("amendments.noticeUnit.days")}</SelectItem>
                     <SelectItem value="weeks">{t("amendments.noticeUnit.weeks")}</SelectItem>
@@ -574,7 +578,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                 </Select>
               </div>
           </div>
-          <div className="col-span-2 space-y-2 rounded-md border p-3">
+          <div className="sm:col-span-2 space-y-2 rounded-md border p-3">
             <div className={rentFormulaChanged ? "grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]" : "grid grid-cols-1 gap-3"}>
               <div>
                 <Label className="mb-1 flex h-5 items-center">{t("leases.formula")} *</Label>
@@ -589,10 +593,12 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                     applyRentFormula(Number(raw) as RentFormula);
                   }}
                 >
-                  <SelectTrigger className="h-8"><SelectValue /></SelectTrigger>
+                  <SelectTrigger aria-label={t("leases.formula")} {...feedback.fieldProps("formula")}><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {commonRentFormulas.length === 0 && (
-                      <SelectItem value="1" disabled>{t("leases.formula.notAvailable")}</SelectItem>
+                    {!commonRentFormulas.some(tier => tier.durationMonths === amendmentRentFormula) && (
+                      <SelectItem value={String(amendmentRentFormula)} disabled>
+                        {amendmentRentFormula === 1 ? t("leases.formula.monthly") : `${amendmentRentFormula} ${t("rentPrepayment.monthsSuffix")}`}
+                      </SelectItem>
                     )}
                     {commonRentFormulas.map(tier => (
                       <SelectItem key={tier.durationMonths} value={String(tier.durationMonths)}>
@@ -608,6 +614,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                     </SelectItem>
                   </SelectContent>
                 </Select>
+                {feedback.messages("formula")}
                 {commonRentFormulas.length === 0 && !formulaCreationUnit && (
                   <p className="mt-1 text-xs text-muted-foreground">{t("leases.formula.requiresCommonTiers")}</p>
                 )}
@@ -632,35 +639,40 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                   onCheckedChange={checked => setIndexationDraft(draft => ({ ...draft, enabled: checked, baseDate: checked ? (draft.baseDate || effectiveDate || lease.startDate) : draft.baseDate }))}
                 />
               </div>
+              {feedback.messages("indexation")}
               {indexationDraft.enabled && (
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                  <div>
-                    <Label>{t("leaseIndexation.baseDate")}</Label>
+                  <FormField label={t("leaseIndexation.baseDate")}>
                     <DateInput value={indexationDraft.baseDate} onChange={value => setIndexationDraft(draft => ({ ...draft, baseDate: value }))} />
-                  </div>
+                  </FormField>
                   <div>
                     <Label>{t("leaseIndexation.baseIndex")}</Label>
-                    <Input className="h-8" type="number" min={0} step="0.0001" value={indexationDraft.baseIndex} onChange={e => setIndexationDraft(draft => ({ ...draft, baseIndex: e.target.value }))} />
+                    <Input type="number" min={0} step="0.0001" value={indexationDraft.baseIndex} onChange={e => setIndexationDraft(draft => ({ ...draft, baseIndex: e.target.value }))}
+                      aria-label={t("leaseIndexation.baseIndex")} {...feedback.fieldProps("indexationBaseIndex")} />
+                    {feedback.messages("indexationBaseIndex")}
                   </div>
                   <div>
                     <Label>{t("leaseIndexation.currentIndex")}</Label>
-                    <Input className="h-8" type="number" min={0} step="0.0001" value={indexationDraft.currentIndex} onChange={e => setIndexationDraft(draft => ({ ...draft, currentIndex: e.target.value }))} />
+                    <Input type="number" min={0} step="0.0001" value={indexationDraft.currentIndex} onChange={e => setIndexationDraft(draft => ({ ...draft, currentIndex: e.target.value }))}
+                      aria-label={t("leaseIndexation.currentIndex")} {...feedback.fieldProps("indexationCurrentIndex")} />
+                    {feedback.messages("indexationCurrentIndex")}
                   </div>
                   <div>
                     <Label>{t("leaseIndexation.cap")}</Label>
-                    <Input className="h-8" type="number" min={0} step="0.01" value={indexationDraft.capPercent} onChange={e => setIndexationDraft(draft => ({ ...draft, capPercent: e.target.value }))} />
+                    <Input type="number" min={0} step="0.01" value={indexationDraft.capPercent} onChange={e => setIndexationDraft(draft => ({ ...draft, capPercent: e.target.value }))}
+                      aria-label={t("leaseIndexation.cap")} {...feedback.fieldProps("indexationCapPercent")} />
+                    {feedback.messages("indexationCapPercent")}
                   </div>
-                  <div>
-                    <Label>{t("leaseIndexation.rounding")}</Label>
+                  <FormField label={t("leaseIndexation.rounding")}>
                     <Select value={indexationDraft.roundingMode} onValueChange={value => setIndexationDraft(draft => ({ ...draft, roundingMode: value as IndexationDraft["roundingMode"] }))}>
-                      <SelectTrigger className="h-8"><SelectValue /></SelectTrigger>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="nearest-cent">{t("leaseIndexation.nearestCent")}</SelectItem>
                         <SelectItem value="nearest-euro">{t("leaseIndexation.nearestEuro")}</SelectItem>
                         <SelectItem value="none">{t("leaseIndexation.noMonthlyRounding")}</SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
+                  </FormField>
                   <div className="md:col-span-3">
                     <Label>{t("leaseIndexation.regulatoryNotes")}</Label>
                     <Textarea value={indexationDraft.notes} onChange={e => setIndexationDraft(draft => ({ ...draft, notes: e.target.value }))} rows={2} />
@@ -671,7 +683,7 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                 <Alert className="border-warning/40 bg-warning/10 text-warning [&>svg]:text-warning">
                   <Info className="h-4 w-4" />
                   <AlertDescription className="text-xs">
-                    When this amendment becomes active, future unpaid rent receivables due on or after the effective date will be recalculated using the updated indexation settings. Allocated future receivables are kept for manual review.
+                    {t("amendments.indexationBillingWarning")}
                   </AlertDescription>
                 </Alert>
               )}
@@ -683,7 +695,6 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                   <div>
                     <Label className="text-xs">{t("units.rentTiers.period")}</Label>
                     <Input
-                      className="h-8"
                       type="number"
                       min={1}
                       value={formulaDraft.durationMonths}
@@ -693,7 +704,6 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                   <div>
                     <Label className="text-xs">{t("units.rentTiers.monthlyRent")}</Label>
                     <Input
-                      className="h-8"
                       type="number"
                       min={0}
                       value={formulaDraft.monthlyRent}
@@ -707,10 +717,10 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                     </div>
                   </div>
                   <div className="flex items-end gap-2">
-                    <Button type="button" variant="ghost" size="sm" className="h-8" onClick={() => setFormulaDraftOpen(false)}>
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setFormulaDraftOpen(false)}>
                       {t("action.cancel")}
                     </Button>
-                    <Button type="button" size="sm" className="h-8" onClick={saveFormulaDraft}>
+                    <Button type="button" size="sm" onClick={saveFormulaDraft}>
                       {t("documents.save")}
                     </Button>
                   </div>
@@ -719,17 +729,17 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
             )}
           </div>
 
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
               <Label>{t("amendments.clauseSummary")}</Label>
               <Textarea value={clauseSummary} onChange={e => setClauseSummary(e.target.value)} />
           </div>
 
-          <div className="col-span-2 border rounded p-3 space-y-2">
+          <div className="sm:col-span-2 border rounded p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <div className="text-sm font-medium">{t("amendments.unitChanges")}</div>
                 <Popover open={addUnitOpen} onOpenChange={setAddUnitOpen}>
                   <PopoverTrigger asChild>
-                    <Button size="sm" variant="outline" className="h-7 text-xs gap-1">
+                    <Button size="sm" variant="outline" className="gap-1">
                       <Plus className="h-3.5 w-3.5" />
                       {t("amendments.addUnit")}
                       <ChevronDown className="h-3 w-3" />
@@ -747,8 +757,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                             onClick={() => {
                               setUnitsToAdd(arr => [...arr, {
                                 unitId: u.id,
-                                rentShare: "",
-                                chargesShare: "0",
+                                rentShare: String(getMonthlyRentForMonths(u, amendmentRentFormula) ?? ""),
+                                chargesShare: String(separateCharges ? (u.baseCharges ?? 0) : 0),
                                 endDate: lease.endDate,
                               }]);
                               setAddUnitOpen(false);
@@ -763,14 +773,15 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                   </PopoverContent>
                 </Popover>
               </div>
+              {feedback.messages("units")}
               <div className="rounded overflow-hidden">
                 <Table>
                   <TableHeader>
                     <TableRow className="h-8">
                       <TableHead className="h-8 text-xs">{t("amendments.unitName")}</TableHead>
                       <TableHead className="h-8 text-xs text-right">{t("amendments.rentShare")}</TableHead>
-                      <TableHead className="h-8 text-xs text-right">{t("amendments.chargesShare")}</TableHead>
-                      <TableHead className="h-8 text-xs">
+                      {separateCharges && <TableHead className="h-8 text-xs text-right">{t("amendments.chargesShare")}</TableHead>}
+                      <TableHead className="h-8 min-w-44 text-xs">
                         <span className="inline-flex items-center gap-1">
                           {t("amendments.unitEndDate")}
                           <Tooltip>
@@ -799,95 +810,111 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                         ? editedEndDates[r.unit.id]
                         : (r.assignment.endDate ?? lease.endDate);
                       return (
-                        <TableRow key={r.unit.id} className={`h-9 ${marked ? "bg-destructive/5" : ""}`}>
-                          <TableCell className={`py-1 text-xs ${marked ? "line-through text-muted-foreground" : ""}`}>
-                            {r.unit.unitCode} — {r.unit.unitLabel}
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <Input className="h-7 text-xs text-right tabular-nums" type="number" disabled={marked}
-                              value={rentVal}
-                              onChange={(e) => setEditedShares(m => ({ ...m, [r.unit.id]: { ...m[r.unit.id], rentShare: e.target.value } }))} />
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <Input className="h-7 text-xs text-right tabular-nums" type="number" disabled={marked}
-                              value={chargesVal}
-                              onChange={(e) => setEditedShares(m => ({ ...m, [r.unit.id]: { ...m[r.unit.id], chargesShare: e.target.value } }))} />
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <DateInput className="h-7 text-xs" disabled={marked}
-                              value={endVal}
-                              onChange={(value) => setEditedEndDates(m => ({ ...m, [r.unit.id]: value }))} />
-                          </TableCell>
-                          <TableCell className="py-1 text-xs">
-                            {marked
-                              ? <Badge variant="destructive" className="text-xs">{t("amendments.toRemove")}</Badge>
-                              : <Badge variant="secondary" className="text-xs">{t("amendments.statusCurrent")}</Badge>}
-                          </TableCell>
-                          <TableCell className="py-1 text-right">
-                            {canRemove && (marked ? (
-                              <Button size="icon" variant="ghost" className="h-7 w-7"
-                                onClick={() => setUnitsToRemove(arr => arr.filter(x => x !== r.unit.id))}
-                                aria-label="undo">
-                                <X className="h-3.5 w-3.5" />
-                              </Button>
-                            ) : (
-                              <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive"
-                                onClick={() => setUnitsToRemove(arr => [...arr, r.unit.id])}
-                                aria-label="remove">
-                                <Minus className="h-3.5 w-3.5" />
-                              </Button>
-                            ))}
-                          </TableCell>
-                        </TableRow>
+                        <Fragment key={r.unit.id}>
+                          <TableRow className={`h-9 ${marked ? "bg-destructive/5" : ""}`}>
+                            <TableCell className={`py-1 text-xs ${marked ? "line-through text-muted-foreground" : ""}`}>
+                              {r.unit.unitCode} — {r.unit.unitLabel}
+                            </TableCell>
+                            <TableCell className="py-1">
+                              <Input className="text-right tabular-nums" type="number" disabled={marked}
+                                {...feedback.unitProps(r.unit.id, "rent", Number(rentVal) < 0)}
+                                value={rentVal}
+                                onChange={(e) => setEditedShares(m => ({ ...m, [r.unit.id]: { ...m[r.unit.id], rentShare: e.target.value } }))} />
+                            </TableCell>
+                            {separateCharges && (
+                              <TableCell className="py-1">
+                                <Input className="text-right tabular-nums" type="number" disabled={marked}
+                                  {...feedback.unitProps(r.unit.id, "charges", Number(chargesVal) < 0)}
+                                  value={chargesVal}
+                                  onChange={(e) => setEditedShares(m => ({ ...m, [r.unit.id]: { ...m[r.unit.id], chargesShare: e.target.value } }))} />
+                              </TableCell>
+                            )}
+                            <TableCell className="py-1">
+                              <DateInput className="h-7 text-xs" disabled={marked}
+                                {...feedback.unitProps(r.unit.id, "date")}
+                                value={endVal}
+                                onChange={(value) => setEditedEndDates(m => ({ ...m, [r.unit.id]: value }))} />
+                            </TableCell>
+                            <TableCell className="py-1 text-xs">
+                              {marked
+                                ? <StatusPill tone="danger">{t("amendments.toRemove")}</StatusPill>
+                                : <StatusPill tone="neutral">{t("amendments.statusCurrent")}</StatusPill>}
+                            </TableCell>
+                            <TableCell className="py-1 text-right">
+                              {canRemove && (marked ? (
+                                <Button size="icon" variant="ghost"
+                                  onClick={() => setUnitsToRemove(arr => arr.filter(x => x !== r.unit.id))}
+                                  aria-label="undo">
+                                  <X className="h-3.5 w-3.5" />
+                                </Button>
+                              ) : (
+                                <Button size="icon" variant="ghost" className="text-destructive"
+                                  onClick={() => setUnitsToRemove(arr => [...arr, r.unit.id])}
+                                  aria-label="remove">
+                                  <Minus className="h-3.5 w-3.5" />
+                                </Button>
+                              ))}
+                            </TableCell>
+                          </TableRow>
+                          {feedback.unitRow(r.unit.id, unitColumns)}
+                        </Fragment>
                       );
                     })}
                     {unitsToAdd.map((a, idx) => {
                       const u = units.find(x => x.id === a.unitId);
                       return (
-                        <TableRow key={`add-${a.unitId}-${idx}`} className="h-9 bg-success/5">
-                          <TableCell className="py-1 text-xs font-medium">
-                            {u ? `${u.unitCode} — ${u.unitLabel}` : a.unitId}
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <Input className="h-7 text-xs text-right tabular-nums" type="number"
-                              value={a.rentShare}
-                              onChange={(e) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, rentShare: e.target.value } : x))} />
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <Input className="h-7 text-xs text-right tabular-nums" type="number"
-                              value={a.chargesShare}
-                              onChange={(e) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, chargesShare: e.target.value } : x))} />
-                          </TableCell>
-                          <TableCell className="py-1">
-                            <DateInput className="h-7 text-xs"
-                              value={a.endDate}
-                              onChange={(value) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, endDate: value } : x))} />
-                          </TableCell>
-                          <TableCell className="py-1 text-xs">
-                            <Badge className="text-xs bg-success text-success-foreground hover:bg-success">{t("amendments.toAdd")}</Badge>
-                          </TableCell>
-                          <TableCell className="py-1 text-right">
-                            <Button size="icon" variant="ghost" className="h-7 w-7"
-                              onClick={() => setUnitsToAdd(arr => arr.filter((_, i) => i !== idx))}
-                              aria-label="undo">
-                              <X className="h-3.5 w-3.5" />
-                            </Button>
-                          </TableCell>
-                        </TableRow>
+                        <Fragment key={`add-${a.unitId}`}>
+                          <TableRow className="h-9 bg-success/5">
+                            <TableCell className="py-1 text-xs font-medium">
+                              {u ? `${u.unitCode} — ${u.unitLabel}` : a.unitId}
+                            </TableCell>
+                            <TableCell className="py-1">
+                              <Input className="text-right tabular-nums" type="number"
+                                {...feedback.unitProps(a.unitId, "rent", Number(a.rentShare) < 0)}
+                                value={a.rentShare}
+                                onChange={(e) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, rentShare: e.target.value } : x))} />
+                            </TableCell>
+                            {separateCharges && (
+                              <TableCell className="py-1">
+                                <Input className="text-right tabular-nums" type="number"
+                                  {...feedback.unitProps(a.unitId, "charges", Number(a.chargesShare) < 0)}
+                                  value={a.chargesShare}
+                                  onChange={(e) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, chargesShare: e.target.value } : x))} />
+                              </TableCell>
+                            )}
+                            <TableCell className="py-1">
+                              <DateInput className="h-7 text-xs"
+                                {...feedback.unitProps(a.unitId, "date")}
+                                value={a.endDate}
+                                onChange={(value) => setUnitsToAdd(arr => arr.map((x, i) => i === idx ? { ...x, endDate: value } : x))} />
+                            </TableCell>
+                            <TableCell className="py-1 text-xs">
+                              <StatusPill tone="success">{t("amendments.toAdd")}</StatusPill>
+                            </TableCell>
+                            <TableCell className="py-1 text-right">
+                              <Button size="icon" variant="ghost"
+                                onClick={() => setUnitsToAdd(arr => arr.filter((_, i) => i !== idx))}
+                                aria-label="undo">
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                          {feedback.unitRow(a.unitId, unitColumns)}
+                        </Fragment>
                       );
                     })}
                     {(currentUnits.length > 0 || unitsToAdd.length > 0) && (
                       <TableRow className="h-9 border-t-2 border-t-border font-medium bg-muted/30">
                         <TableCell className="py-1 text-xs">{t("common.total")}</TableCell>
                         <TableCell className="py-1 text-xs text-right tabular-nums">{formatCurrency(totalRent, currency, property?.locale)}</TableCell>
-                        <TableCell className="py-1 text-xs text-right tabular-nums">{formatCurrency(totalCharges, currency, property?.locale)}</TableCell>
+                        {separateCharges && <TableCell className="py-1 text-xs text-right tabular-nums">{formatCurrency(totalCharges, currency, property?.locale)}</TableCell>}
                         <TableCell className="py-1" />
                         <TableCell className="py-1" />
                         <TableCell className="py-1" />
                       </TableRow>
                     )}
                     {currentUnits.length === 0 && unitsToAdd.length === 0 && (
-                      <TableRow><TableCell colSpan={6} className="py-3 text-center text-xs text-muted-foreground">{t("amendments.noUnitsAvailable")}</TableCell></TableRow>
+                      <TableRow><TableCell colSpan={unitColumns} className="py-3 text-center text-xs text-muted-foreground">{t("amendments.noUnitsAvailable")}</TableCell></TableRow>
                     )}
                   </TableBody>
                 </Table>
@@ -899,12 +926,12 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
               </div>
           </div>
 
-          <div className="col-span-2 border rounded p-3 space-y-2">
+          <div className="sm:col-span-2 border rounded p-3 space-y-2">
             <div className="flex items-center justify-between">
               <div className="text-sm font-medium">{t("amendments.coTenants")}</div>
               <Popover open={addTenantOpen} onOpenChange={setAddTenantOpen}>
                 <PopoverTrigger asChild>
-                  <Button size="sm" variant="outline" className="h-7 text-xs gap-1">
+                  <Button size="sm" variant="outline" className="gap-1">
                     <Plus className="h-3.5 w-3.5" />
                     {t("amendments.addCoTenant")}
                     <ChevronDown className="h-3 w-3" />
@@ -964,18 +991,18 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                         <TableCell className="py-1 text-xs text-muted-foreground">{tn?.phone ?? "—"}</TableCell>
                         <TableCell className="py-1 text-xs">
                           {marked
-                            ? <Badge variant="destructive" className="text-xs">{t("amendments.toRemove")}</Badge>
-                            : <Badge variant="secondary" className="text-xs">{t("amendments.statusCurrent")}</Badge>}
+                            ? <StatusPill tone="danger">{t("amendments.toRemove")}</StatusPill>
+                            : <StatusPill tone="neutral">{t("amendments.statusCurrent")}</StatusPill>}
                         </TableCell>
                         <TableCell className="py-1 text-right">
                           {marked ? (
-                            <Button size="icon" variant="ghost" className="h-7 w-7"
+                            <Button size="icon" variant="ghost"
                               onClick={() => setTenantsToRemove(arr => arr.filter(x => x !== tid))}
                               aria-label="undo">
                               <X className="h-3.5 w-3.5" />
                             </Button>
                           ) : (
-                            <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive"
+                            <Button size="icon" variant="ghost" className="text-destructive"
                               onClick={() => setTenantsToRemove(arr => [...arr, tid])}
                               aria-label="remove">
                               <Minus className="h-3.5 w-3.5" />
@@ -995,10 +1022,10 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
                         <TableCell className="py-1 text-xs text-muted-foreground">{tn?.email ?? "—"}</TableCell>
                         <TableCell className="py-1 text-xs text-muted-foreground">{tn?.phone ?? "—"}</TableCell>
                         <TableCell className="py-1 text-xs">
-                          <Badge className="text-xs bg-success text-success-foreground hover:bg-success">{t("amendments.toAdd")}</Badge>
+                          <StatusPill tone="success">{t("amendments.toAdd")}</StatusPill>
                         </TableCell>
                         <TableCell className="py-1 text-right">
-                          <Button size="icon" variant="ghost" className="h-7 w-7"
+                          <Button size="icon" variant="ghost"
                             onClick={() => setTenantsToAdd(arr => arr.filter((_, i) => i !== idx))}
                             aria-label="undo">
                             <X className="h-3.5 w-3.5" />
@@ -1015,42 +1042,11 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
             </div>
           </div>
 
-          <div className="col-span-2">
+          <div className="sm:col-span-2">
             <Label>{t("amendments.notes")}</Label>
             <Textarea value={notes} onChange={e => setNotes(e.target.value)} />
           </div>
         </fieldset>
-
-        {(() => {
-          const blockers = liveValidation?.blockers ?? [];
-          // Past-date warning is already surfaced inline next to the effective date field.
-          const warnings = (liveValidation?.warnings ?? []).filter(w => w.code !== "AMD_EFFECTIVE_IN_PAST");
-          if (blockers.length === 0 && warnings.length === 0 && !coverageGap) return null;
-          const isDestructive = blockers.length > 0;
-          return (
-            <Alert
-              variant={isDestructive ? "destructive" : "default"}
-              className={isDestructive ? "" : "border-warning/40 bg-warning/10 text-warning [&>svg]:text-warning"}
-            >
-              <AlertTriangle className="h-4 w-4" />
-              <AlertDescription>
-                <ul className="list-disc ml-4 text-xs space-y-0.5">
-                  {blockers.map(b => {
-                    const k = `amendments.error.${b.code}` as TranslationKey;
-                    const tr = (t as (key: TranslationKey) => string)(k);
-                    return <li key={b.code}>{tr && tr !== k ? tr : b.message}</li>;
-                  })}
-                  {warnings.map(w => {
-                    const k = `amendments.error.${w.code}` as TranslationKey;
-                    const tr = (t as (key: TranslationKey) => string)(k);
-                    return <li key={w.code}>{tr && tr !== k ? tr : w.message}</li>;
-                  })}
-                  {coverageGap && <li>{t("amendments.gapWarning")}</li>}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          );
-        })()}
 
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
@@ -1059,8 +1055,8 @@ export function AmendmentDialog({ open, onOpenChange, lease, existing }: Props) 
           {editable && !isActive && (
             <div className="flex gap-2">
               <Button variant="outline" disabled={!canSubmit} onClick={() => save("draft")}>{t("amendments.saveDraft")}</Button>
-              <Button variant="outline" disabled={!scheduleGate.ok} onClick={requestSchedule}>{t("amendments.schedule")}</Button>
-              <Button disabled={!activateGate.ok} onClick={requestActivate}>{t("amendments.activate")}</Button>
+              <Button variant="outline" disabled={!canSubmit || !scheduleGate.ok} onClick={requestSchedule}>{t("amendments.schedule")}</Button>
+              <Button disabled={!canSubmit || !activateGate.ok} onClick={requestActivate}>{t("amendments.activate")}</Button>
             </div>
           )}
         </DialogFooter>

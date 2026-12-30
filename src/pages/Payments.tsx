@@ -1,10 +1,14 @@
+import { FormField } from "@/components/shared/FormField";
+import { NoResults } from "@/components/shared/NoResults";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState } from "react";
-import { localTodayISO } from "@/lib/calendarToday";
 import { useBusinessNow } from "@/hooks/use-business-now";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -15,19 +19,16 @@ import {
 import { CircleDot, Tag } from "lucide-react";
 import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { EmptyState } from "@/components/shared/EmptyState";
-import { DateInput } from "@/components/shared/DateInput";
 import { formatCurrency, formatDate } from "@/lib/formatters";
 import { getTenantFullName } from "@/types";
 import { computeReceivableStatus, getItemTypeLabel, getSourceTypeLabel, getAllocationTypeLabel, isReceiptAllocatable } from "@/types/receivables";
-import type { CashReceiptSourceType, ReceivableItemType } from "@/types/receivables";
-import { Plus, AlertTriangle, CheckCircle2, Clock, Search, ArrowRightLeft, Banknote, CircleDollarSign } from "lucide-react";
-import { Link } from "react-router-dom";
+import type { ReceivableItemType } from "@/types/receivables";
+import { isPastDue } from "@/lib/receivableBalances";
+import { AlertTriangle, CheckCircle2, Clock, Search, ArrowRightLeft, Banknote, CircleDollarSign } from "lucide-react";
+import { Link, useSearchParams } from "react-router-dom";
 import { useSettings } from "@/context/SettingsContext";
 import { useTableSort, sortRows } from "@/hooks/use-table-sort";
 import { SortableTableHead } from "@/components/shared/SortableTableHead";
@@ -35,8 +36,7 @@ import { usePagination } from "@/hooks/use-pagination";
 import { TablePagination } from "@/components/common/TablePagination";
 import { QuickPayReceivableDialog } from "@/components/payments/QuickPayReceivableDialog";
 import { useToast } from "@/hooks/use-toast";
-import { positiveNumber } from "@/lib/validation";
-import { receiptCurrencyChoices } from "@/lib/currencies";
+import { CashReceiptDialog } from "@/components/payments/CashReceiptDialog";
 import { isReceivableAllocatable, leaseIncludesTenant, receiptMatchesReceivable } from "@/lib/reconciliation";
 import { reviewManualAllocationDraft } from "@/lib/manualAllocationDraft";
 import { reviewScheduledReceivableDuplicates } from "@/lib/receivableDuplicates";
@@ -50,7 +50,7 @@ import {
 } from "@/components/ui/alert-dialog";
 
 export default function Payments() {
-  const { t } = useSettings();
+  const { t, locale } = useSettings();
   const { toast } = useToast();
   const { currentPortfolio } = usePortfolio();
   const canWrite = usePortfolioWriteAccess();
@@ -58,7 +58,7 @@ export default function Payments() {
     retryLoad,
     receivableItems, cashReceipts, allocations,
     leases, tenants, properties, units,
-    createCashReceiptPersisted, allocateCashReceipt, autoAllocateCashReceipt,
+    identifyCashReceipt, allocateCashReceipt, autoAllocateCashReceipt,
     getReceivableItemsByLease, getReceivableItemsByTenant,
   } = useAppData();
 
@@ -66,7 +66,8 @@ export default function Payments() {
   const [receiptStatusFilter, setReceiptStatusFilter] = useState<string[]>([]);
   const [propertyFilter, setPropertyFilter] = useState<string[]>([]);
   const [typeFilter, setTypeFilter] = useState<string[]>([]);
-  const [overdueOnly, setOverdueOnly] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const overdueOnly = searchParams.get("overdue") === "1";
   const [unmatchedOnly, setUnmatchedOnly] = useState(false);
   const [search, setSearch] = useState("");
   const [addReceiptOpen, setAddReceiptOpen] = useState(false);
@@ -94,24 +95,11 @@ export default function Payments() {
     }
   };
 
-  // Add receipt form
-  const [formSourceType, setFormSourceType] = useState<CashReceiptSourceType>("bank-transfer");
-  const [formDate, setFormDate] = useState(localTodayISO());
-  const [formAmount, setFormAmount] = useState("");
-  const [formCurrencyCode, setFormCurrencyCode] = useState("");
-  const [formCurrencyError, setFormCurrencyError] = useState(false);
-  const [formTenantId, setFormTenantId] = useState("");
-  const [formLeaseId, setFormLeaseId] = useState("");
-  const [formReference, setFormReference] = useState("");
-  const [formRemittance, setFormRemittance] = useState("");
-  const [formPayerName, setFormPayerName] = useState("");
-  const [formPayerIban, setFormPayerIban] = useState("");
-  const [formNotes, setFormNotes] = useState("");
-  const [formAutoAllocate, setFormAutoAllocate] = useState(true);
-
   // Manual allocation form
   const [allocAmounts, setAllocAmounts] = useState<Record<string, string>>({});
   const [allocationSaving, setAllocationSaving] = useState(false);
+  const [payerTenantId, setPayerTenantId] = useState("");
+  const [payerLeaseId, setPayerLeaseId] = useState("");
 
   const businessNow = useBusinessNow();
 
@@ -132,21 +120,17 @@ export default function Payments() {
     const tenant = ri.tenantId ? tenants.find(tn => tn.id === ri.tenantId) : undefined;
     const prop = ri.propertyId ? properties.find(p => p.id === ri.propertyId) : undefined;
     const unit = ri.unitId ? units.find(u => u.id === ri.unitId) : undefined;
-    const effectiveStatus = computeReceivableStatus(ri, propertyBusinessDateISO(prop, businessNow));
-    return { ...ri, lease, tenant, prop, unit, effectiveStatus };
+    const asOf = propertyBusinessDateISO(prop, businessNow);
+    const effectiveStatus = computeReceivableStatus(ri, asOf);
+    return { ...ri, lease, tenant, prop, unit, effectiveStatus, pastDue: isPastDue(ri, asOf) };
   });
 
   const filteredReceivables = enrichedReceivables.filter(ri => {
     if (receivableStatusFilter.length > 0 && !receivableStatusFilter.includes(ri.effectiveStatus)) return false;
     if (propertyFilter.length > 0 && (!ri.prop?.id || !propertyFilter.includes(ri.prop.id))) return false;
     if (typeFilter.length > 0 && !typeFilter.includes(ri.itemType)) return false;
-    if (overdueOnly && ri.effectiveStatus !== "overdue") return false;
-    if (search) {
-      const q = search.toLowerCase();
-      const tenantName = ri.tenant ? getTenantFullName(ri.tenant).toLowerCase() : "";
-      const leaseRef = ri.lease?.leaseReference.toLowerCase() ?? "";
-      if (!tenantName.includes(q) && !leaseRef.includes(q) && !ri.label.toLowerCase().includes(q)) return false;
-    }
+    if (overdueOnly && !ri.pastDue) return false;
+    if (!matchesRecord(search, ri.tenant && getTenantFullName(ri.tenant), ri.lease?.leaseReference, ri.label, ri.prop?.name)) return false;
     return true;
   }).sort((a, b) => b.dueDate.localeCompare(a.dueDate));
 
@@ -177,13 +161,7 @@ export default function Payments() {
     if (receiptStatusFilter.length > 0 && !receiptStatusFilter.includes(cr.status)) return false;
     if (propertyFilter.length > 0 && (!cr.prop?.id || !propertyFilter.includes(cr.prop.id))) return false;
     if (unmatchedOnly && cr.unmatchedAmount <= 0) return false;
-    if (search) {
-      const q = search.toLowerCase();
-      const tenantName = cr.tenant ? getTenantFullName(cr.tenant).toLowerCase() : "";
-      const payerName = cr.payerName?.toLowerCase() ?? "";
-      const ref = cr.reference?.toLowerCase() ?? "";
-      if (!tenantName.includes(q) && !payerName.includes(q) && !ref.includes(q)) return false;
-    }
+    if (!matchesRecord(search, cr.tenant && getTenantFullName(cr.tenant), cr.lease?.leaseReference, cr.payerName, cr.reference)) return false;
     return true;
   });
 
@@ -207,7 +185,8 @@ export default function Payments() {
     const ri = receivableItems.find(r => r.id === al.receivableItemId);
     const tenant = ri?.tenantId ? tenants.find(tn => tn.id === ri.tenantId) : undefined;
     return { ...al, receipt, ri, tenant };
-  });
+  }).filter(al => matchesRecord(search, al.tenant && getTenantFullName(al.tenant), al.receipt?.reference,
+    al.receipt?.payerName, al.ri?.label, leases.find(lease => lease.id === al.ri?.leaseId)?.leaseReference));
 
   const sortedAllocations = sortRows(enrichedAllocations, alSort, (al, key) => {
     switch (key) {
@@ -225,64 +204,28 @@ export default function Payments() {
   const crPg = usePagination(sortedReceipts);
   const alPg = usePagination(sortedAllocations);
 
-  const selectedLease = formLeaseId ? leases.find(l => l.id === formLeaseId) : undefined;
-  const selectedProp = selectedLease ? properties.find(p => p.id === selectedLease.propertyId) : undefined;
-  const { options: currencyOptions, defaultCurrency } = receiptCurrencyChoices(properties);
-  const receiptCurrency = formCurrencyCode || selectedProp?.currencyCode || defaultCurrency;
-
-  const handleAddReceipt = async () => {
-    if (!canWrite) return;
-    if (!positiveNumber(formAmount)) {
-      toast({ title: t("common.validationError"), description: "Receipt amount must be greater than zero.", variant: "destructive" });
-      return;
-    }
-    if (!receiptCurrency) {
-      setFormCurrencyError(true);
-      toast({ title: t("common.validationError"), description: t("payments.dialog.currencyRequired"), variant: "destructive" });
-      return;
-    }
-    const amt = parseFloat(formAmount);
-    const propId = selectedLease ? selectedLease.propertyId : null;
-    const unitId = selectedLease ? selectedLease.unitId : null;
-    try {
-      await createCashReceiptPersisted({
-      tenantId: formTenantId || null,
-      leaseId: formLeaseId || null,
-      propertyId: propId,
-      unitId,
-      sourceType: formSourceType,
-      paymentDate: formDate,
-      bookingDate: null,
-      valueDate: null,
-      amountReceived: amt,
-      currencyCode: receiptCurrency,
-      payerName: formPayerName || null,
-      payerIban: formPayerIban || null,
-      payerBic: null,
-      reference: formReference || null,
-      remittanceInformation: formRemittance || null,
-      endToEndReference: null,
-      status: "unmatched",
-      unmatchedAmount: amt,
-      notes: formNotes,
-      importBatchId: null,
-      rawBankTransactionId: null,
-      }, formAutoAllocate);
-    } catch (err) {
-      toast({
-        title: t("common.validationError"),
-        description: err instanceof Error ? err.message : "Cash receipt could not be saved.",
-        variant: "destructive",
-      });
-      return;
-    }
-    setAddReceiptOpen(false);
-    setFormAmount(""); setFormCurrencyCode(""); setFormCurrencyError(false); setFormReference(""); setFormNotes(""); setFormPayerName(""); setFormPayerIban(""); setFormRemittance("");
-    setFormTenantId(""); setFormLeaseId("");
-  };
 
   // Manual allocation
   const allocReceipt = allocateReceiptId ? cashReceipts.find(r => r.id === allocateReceiptId) : null;
+  const identifyPayer = allocReceipt && !allocReceipt.tenantId && !allocReceipt.leaseId
+    && isReceiptAllocatable(allocReceipt) && allocReceipt.amountReceived === allocReceipt.unmatchedAmount
+    && !allocations.some(row => row.cashReceiptId === allocReceipt.id);
+  const payerLeases = leases.filter(lease =>
+    (!allocReceipt?.propertyId || lease.propertyId === allocReceipt.propertyId)
+    && (!payerTenantId || leaseIncludesTenant(lease, payerTenantId)));
+  const handleIdentify = async () => {
+    if (!canWrite || !currentPortfolio || !identifyPayer || allocationSaving || !payerTenantId) return;
+    const lease = payerLeases.find(row => row.id === payerLeaseId);
+    if (payerLeaseId && !lease) return;
+    setAllocationSaving(true);
+    try {
+      await identifyCashReceipt(allocReceipt, payerTenantId, lease);
+    } catch (error) {
+      toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+    } finally {
+      setAllocationSaving(false);
+    }
+  };
   const allocOpenItems = allocReceipt ? receivableItems.filter(ri => {
     if (!isReceivableAllocatable(ri)) return false;
     return receiptMatchesReceivable(allocReceipt, ri);
@@ -339,22 +282,12 @@ export default function Payments() {
 
   return (
     <div className="page-shell">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="page-title">{t("payments.pageTitle")}</h1>
-          <p className="page-description">{t("payments.pageSubtitle")}</p>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="h-9 min-w-[180px] max-w-[400px] pl-9 sm:w-auto" />
-          </div>
-          {canWrite && <Button onClick={() => setAddReceiptOpen(true)} size="sm"><Plus className="h-4 w-4 mr-1" />{t("payments.recordCashReceipt")}</Button>}
-        </div>
-      </div>
+      <ListHeader title={t("payments.pageTitle")}
+        search={search} onSearch={setSearch} placeholder={t("payments.searchPlaceholder")}
+        action={t("payments.recordCashReceipt")} onAdd={canWrite ? () => setAddReceiptOpen(true) : undefined} />
 
       <Tabs defaultValue="receivables">
-        <TabsList>
+        <TabsList className="h-auto flex-wrap">
           <TabsTrigger value="receivables">{t("payments.tab.receivables")} ({filteredReceivables.length})</TabsTrigger>
           <TabsTrigger value="receipts">{t("payments.tab.cashReceipts")} ({filteredReceipts.length})</TabsTrigger>
           <TabsTrigger value="allocations">{t("payments.tab.allocations")} ({enrichedAllocations.length})</TabsTrigger>
@@ -391,21 +324,31 @@ export default function Payments() {
                 value: k, label: getItemTypeLabel(t, k), icon: RECEIVABLE_TYPE_ICONS[k],
               }))}
             />
-            <Button variant={overdueOnly ? "default" : "outline"} size="sm" className="h-9 font-normal" onClick={() => setOverdueOnly(!overdueOnly)}>
-              <AlertTriangle className="h-3.5 w-3.5 text-muted-foreground mr-1.5" />{t("payments.filter.overdueOnly")}
+            <Button variant={overdueOnly ? "default" : "outline"} aria-pressed={overdueOnly} size="sm" className="font-normal" onClick={() => setSearchParams(previous => { const next = new URLSearchParams(previous); if (overdueOnly) next.delete("overdue"); else next.set("overdue", "1"); return next; }, { replace: true })}>
+              <AlertTriangle className="h-3.5 w-3.5 text-current mr-1.5" />{t("payments.filter.overdueOnly")}
             </Button>
             {canCleanDuplicates && (duplicateReview.removable.length > 0 || duplicateReview.ambiguousGroups.length > 0) && (
-              <Button variant="outline" size="sm" className="h-9" onClick={() => setDuplicateDialogOpen(true)}>
+              <Button variant="outline" size="sm" onClick={() => setDuplicateDialogOpen(true)}>
                 <AlertTriangle className="mr-1.5 h-4 w-4" />
                 {t("payments.duplicates.review")} ({duplicateReview.removable.length || duplicateReview.ambiguousGroups.length})
               </Button>
             )}
           </div>
-          {filteredReceivables.length === 0 ? (
+          {!filteredReceivables.length && receivableItems.length > 0 ? (
+            <NoResults onReset={() => {
+              setSearch("");
+              setReceivableStatusFilter([]);
+              setTypeFilter([]);
+              setPropertyFilter([]);
+              const next = new URLSearchParams(searchParams);
+              next.delete("overdue");
+              setSearchParams(next, { replace: true });
+            }} />
+          ) : filteredReceivables.length === 0 ? (
             <EmptyState icon={Search} title={t("payments.empty.receivables")} description={t("payments.empty.receivablesDesc")} />
           ) : (
             <Card>
-              <Table>
+              <RecordTable summary={["tenant", "status", "dueDate", "outstanding"]}>
                 <TableHeader>
                   <TableRow>
                     <SortableTableHead sortKey="dueDate" sort={rvSort} onSort={rvToggle}>{t("payments.table.dueDate")}</SortableTableHead>
@@ -425,18 +368,23 @@ export default function Payments() {
                   {rvPg.pageItems.map(ri => (
                     <TableRow key={ri.id}>
                       <TableCell className="text-muted-foreground">{formatDate(ri.dueDate, ri.prop?.locale)}</TableCell>
-                      <TableCell className="text-muted-foreground">{ri.tenant ? <a href={`/tenants/${ri.tenant.id}`} className="hover:underline">{getTenantFullName(ri.tenant)}</a> : "—"}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">{ri.lease ? <a href={`/leases/${ri.lease.id}`} className="hover:underline">{ri.lease.leaseReference}</a> : "—"}</TableCell>
+                      <TableCell className="text-muted-foreground">{ri.tenant ? <Link to={`/tenants/${ri.tenant.id}`} className="hover:underline">{getTenantFullName(ri.tenant)}</Link> : "—"}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{ri.lease ? <Link to={`/leases/${ri.lease.id}`} className="hover:underline">{ri.lease.leaseReference}</Link> : "—"}</TableCell>
                       <TableCell className="text-muted-foreground">{ri.prop?.name ?? "—"}</TableCell>
                       <TableCell className="text-muted-foreground">{getItemTypeLabel(t, ri.itemType)}</TableCell>
                       <TableCell className="text-muted-foreground">{ri.label}</TableCell>
                       <TableCell className="text-right text-muted-foreground">{formatCurrency(ri.expectedAmount, ri.currencyCode, ri.prop?.locale)}</TableCell>
-                      <TableCell className="text-right text-muted-foreground">{formatCurrency(ri.allocatedAmount, ri.currencyCode, ri.prop?.locale)}</TableCell>
-                      <TableCell className="text-right text-muted-foreground">{ri.outstandingAmount > 0 ? formatCurrency(ri.outstandingAmount, ri.currencyCode, ri.prop?.locale) : "—"}</TableCell>
+                      <TableCell className="text-right text-muted-foreground">
+                        {formatCurrency(ri.allocatedAmount, ri.currencyCode, ri.prop?.locale)}
+                        {!!ri.creditedAmount && (
+                          <div className="text-xs">{locale === "fr" ? "Crédit" : "Credit"}: {formatCurrency(ri.creditedAmount, ri.currencyCode, ri.prop?.locale)}</div>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right text-muted-foreground">{ri.outstandingAmount !== 0 ? formatCurrency(ri.outstandingAmount, ri.currencyCode, ri.prop?.locale) : "—"}</TableCell>
                       <TableCell><StatusBadge status={ri.effectiveStatus} /></TableCell>
                       {canWrite && <TableCell className="text-right">
                         {ri.outstandingAmount > 0 && ri.status !== "cancelled" && ri.status !== "disputed" && ri.status !== "written-off" ? (
-                          <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={() => setQuickPayRiId(ri.id)}>
+                          <Button variant="outline" size="sm" className="gap-1" onClick={() => setQuickPayRiId(ri.id)}>
                             <CircleDollarSign className="h-3 w-3" />{t("payments.action.markPaid")}
                           </Button>
                         ) : (
@@ -446,7 +394,7 @@ export default function Payments() {
                     </TableRow>
                   ))}
                 </TableBody>
-              </Table>
+              </RecordTable>
               <TablePagination page={rvPg.page} pageSize={rvPg.pageSize} total={rvPg.total} totalPages={rvPg.totalPages} from={rvPg.from} to={rvPg.to} onPageChange={rvPg.setPage} onPageSizeChange={rvPg.setPageSize} />
             </Card>
           )}
@@ -474,15 +422,22 @@ export default function Payments() {
                 { value: "exception", label: t("payments.filter.exception"), icon: RECEIPT_STATUS_ICONS.exception },
               ]}
             />
-            <Button variant={unmatchedOnly ? "default" : "outline"} size="sm" className="h-9 font-normal" onClick={() => setUnmatchedOnly(!unmatchedOnly)}>
-              <ArrowRightLeft className="h-3.5 w-3.5 text-muted-foreground mr-1.5" />{t("payments.filter.unmatchedOnly")}
+            <Button aria-pressed={unmatchedOnly} variant={unmatchedOnly ? "default" : "outline"} size="sm" className="font-normal" onClick={() => setUnmatchedOnly(!unmatchedOnly)}>
+              <ArrowRightLeft className="h-3.5 w-3.5 text-current mr-1.5" />{t("payments.filter.unmatchedOnly")}
             </Button>
           </div>
-          {filteredReceipts.length === 0 ? (
+          {!filteredReceipts.length && cashReceipts.length > 0 ? (
+            <NoResults onReset={() => {
+              setSearch("");
+              setReceiptStatusFilter([]);
+              setPropertyFilter([]);
+              setUnmatchedOnly(false);
+            }} />
+          ) : filteredReceipts.length === 0 ? (
             <EmptyState icon={Banknote} title={t("payments.empty.cashReceipts")} description={t("payments.empty.cashReceiptsDesc")} />
           ) : (
             <Card>
-              <Table>
+              <RecordTable summary={["tenant", "status", "reference", "received"]}>
                 <TableHeader>
                   <TableRow>
                     <SortableTableHead sortKey="date" sort={crSort} onSort={crToggle}>{t("payments.table.date")}</SortableTableHead>
@@ -502,8 +457,8 @@ export default function Payments() {
                     <TableRow key={cr.id}>
                       <TableCell className="text-muted-foreground">{formatDate(cr.paymentDate, cr.prop?.locale)}</TableCell>
                       <TableCell className="text-muted-foreground">{cr.payerName ?? "—"}</TableCell>
-                      <TableCell className="text-muted-foreground">{cr.tenant ? <a href={`/tenants/${cr.tenant.id}`} className="hover:underline">{getTenantFullName(cr.tenant)}</a> : "—"}</TableCell>
-                      <TableCell className="font-mono text-xs text-muted-foreground">{cr.lease ? <a href={`/leases/${cr.lease.id}`} className="hover:underline">{cr.lease.leaseReference}</a> : "—"}</TableCell>
+                      <TableCell className="text-muted-foreground">{cr.tenant ? <Link to={`/tenants/${cr.tenant.id}`} className="hover:underline">{getTenantFullName(cr.tenant)}</Link> : "—"}</TableCell>
+                      <TableCell className="font-mono text-xs text-muted-foreground">{cr.lease ? <Link to={`/leases/${cr.lease.id}`} className="hover:underline">{cr.lease.leaseReference}</Link> : "—"}</TableCell>
                       <TableCell className="text-right text-muted-foreground">{formatCurrency(cr.amountReceived, cr.currencyCode, cr.prop?.locale)}</TableCell>
                       <TableCell className="text-right text-muted-foreground">{cr.unmatchedAmount > 0 ? formatCurrency(cr.unmatchedAmount, cr.currencyCode, cr.prop?.locale) : "—"}</TableCell>
                       <TableCell className="text-muted-foreground">{getSourceTypeLabel(t, cr.sourceType)}</TableCell>
@@ -511,7 +466,7 @@ export default function Payments() {
                       <TableCell><StatusBadge status={cr.status} /></TableCell>
                       {canWrite && <TableCell>
                         {isReceiptAllocatable(cr) ? (
-                          <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={() => { setAllocateReceiptId(cr.id); setAllocAmounts({}); }}>
+                          <Button variant="outline" size="sm" className="gap-1" onClick={() => { setAllocateReceiptId(cr.id); setAllocAmounts({}); setPayerTenantId(""); setPayerLeaseId(""); }}>
                             <ArrowRightLeft className="h-3 w-3" />{t("payments.action.allocate")}
                           </Button>
                         ) : (
@@ -521,7 +476,7 @@ export default function Payments() {
                     </TableRow>
                   ))}
                 </TableBody>
-              </Table>
+              </RecordTable>
               <TablePagination page={crPg.page} pageSize={crPg.pageSize} total={crPg.total} totalPages={crPg.totalPages} from={crPg.from} to={crPg.to} onPageChange={crPg.setPage} onPageSizeChange={crPg.setPageSize} />
             </Card>
           )}
@@ -529,11 +484,13 @@ export default function Payments() {
 
         {/* ===== TAB 3: ALLOCATIONS ===== */}
         <TabsContent value="allocations">
-          {enrichedAllocations.length === 0 ? (
+          {!enrichedAllocations.length && allocations.length > 0 ? (
+            <NoResults onReset={() => setSearch("")} />
+          ) : enrichedAllocations.length === 0 ? (
             <EmptyState icon={ArrowRightLeft} title={t("payments.empty.allocations")} description={t("payments.empty.allocationsDesc")} />
           ) : (
             <Card>
-              <Table>
+              <RecordTable summary={["tenant", "amount", "date", "type"]}>
                 <TableHeader>
                   <TableRow>
                     <SortableTableHead sortKey="date" sort={alSort} onSort={alToggle}>{t("payments.table.date")}</SortableTableHead>
@@ -561,7 +518,7 @@ export default function Payments() {
                               ? `/tenants/${al.ri.tenantId}`
                               : null;
                             return href ? (
-                              <a href={href} className="hover:underline text-foreground">{al.ri.label}</a>
+                              <Link to={href} className="hover:underline text-foreground">{al.ri.label}</Link>
                             ) : (
                               <span className="text-muted-foreground">{al.ri.label}</span>
                             );
@@ -571,13 +528,13 @@ export default function Payments() {
                         )}
                       </TableCell>
                       <TableCell className="text-muted-foreground">{al.ri ? getItemTypeLabel(t, al.ri.itemType) : "—"}</TableCell>
-                      <TableCell className="text-muted-foreground">{al.tenant ? <a href={`/tenants/${al.tenant.id}`} className="hover:underline text-foreground">{getTenantFullName(al.tenant)}</a> : "—"}</TableCell>
+                      <TableCell className="text-muted-foreground">{al.tenant ? <Link to={`/tenants/${al.tenant.id}`} className="hover:underline text-foreground">{getTenantFullName(al.tenant)}</Link> : "—"}</TableCell>
                       <TableCell className="text-right text-muted-foreground">{formatCurrency(al.allocatedAmount, al.ri?.currencyCode ?? al.receipt?.currencyCode)}</TableCell>
                       <TableCell className="text-muted-foreground">{getAllocationTypeLabel(t, al.allocationType)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
-              </Table>
+              </RecordTable>
               <TablePagination page={alPg.page} pageSize={alPg.pageSize} total={alPg.total} totalPages={alPg.totalPages} from={alPg.from} to={alPg.to} onPageChange={alPg.setPage} onPageSizeChange={alPg.setPageSize} />
             </Card>
           )}
@@ -630,102 +587,10 @@ export default function Payments() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* ===== ADD CASH RECEIPT SHEET ===== */}
-      <Dialog open={canWrite && addReceiptOpen} onOpenChange={setAddReceiptOpen}>
-        <DialogContent>
-          <DialogHeader><DialogTitle>{t("payments.dialog.recordTitle")}</DialogTitle></DialogHeader>
-          <div className="space-y-4 mt-4">
-            <div>
-              <Label>{t("payments.dialog.sourceType")}</Label>
-              <Select value={formSourceType} onValueChange={v => setFormSourceType(v as CashReceiptSourceType)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {(["bank-transfer","instant-transfer","direct-debit","card","cash","cheque","manual"] as CashReceiptSourceType[]).map(k => (
-                    <SelectItem key={k} value={k}>{getSourceTypeLabel(t, k)}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label>{t("payments.dialog.paymentDate")}</Label>
-              <DateInput value={formDate} onChange={setFormDate} />
-            </div>
-            <div>
-              <Label>{t("payments.dialog.amountReceived")}{receiptCurrency ? ` (${receiptCurrency})` : ""}</Label>
-              <Input type="number" step="0.01" min="0" value={formAmount} onChange={e => setFormAmount(e.target.value)} placeholder="0.00" />
-            </div>
-              <div>
-                <Label>{t("properties.currency")} *</Label>
-                <Select value={receiptCurrency} onValueChange={value => { setFormCurrencyCode(value); setFormCurrencyError(false); }}>
-                  <SelectTrigger className={formCurrencyError ? "border-destructive" : undefined}><SelectValue placeholder={t("payments.dialog.selectCurrency")} /></SelectTrigger>
-                  <SelectContent>
-                    {currencyOptions.map(code => <SelectItem key={code} value={code}>{code}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-                {formCurrencyError && <p className="text-xs text-destructive mt-1">{t("payments.dialog.currencyRequired")}</p>}
-                {selectedProp && receiptCurrency && receiptCurrency !== selectedProp.currencyCode && (
-                  <p className="text-xs text-warning mt-1">{t("payments.dialog.currencyMismatchWarning")}</p>
-                )}
-              </div>
-            <div>
-              <Label>{t("payments.dialog.tenantOptional")}</Label>
-              <Select value={formTenantId || "__none__"} onValueChange={v => { setFormTenantId(v === "__none__" ? "" : v); setFormLeaseId(""); setFormCurrencyCode(""); }}>
-                <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectTenant")} /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__">{t("payments.dialog.none")}</SelectItem>
-                  {tenants.filter(tn => tn.status === "active").map(tn => (
-                    <SelectItem key={tn.id} value={tn.id}>{getTenantFullName(tn)}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label>{t("payments.dialog.leaseOptional")}</Label>
-              <Select value={formLeaseId || "__none__"} onValueChange={v => { setFormLeaseId(v === "__none__" ? "" : v); setFormCurrencyCode(""); }}>
-                <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectLease")} /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__">{t("payments.dialog.none")}</SelectItem>
-                  {leases.filter(l => !formTenantId || leaseIncludesTenant(l, formTenantId)).map(l => {
-                    const tn = tenants.find(x => x.id === l.primaryTenantId);
-                    return <SelectItem key={l.id} value={l.id}>{l.leaseReference} — {tn ? getTenantFullName(tn) : ""}</SelectItem>;
-                  })}
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label>{t("payments.dialog.reference")}</Label>
-              <Input value={formReference} onChange={e => setFormReference(e.target.value)} placeholder={t("payments.dialog.referencePh")} />
-            </div>
-            <div>
-              <Label>{t("payments.dialog.payerName")}</Label>
-              <Input value={formPayerName} onChange={e => setFormPayerName(e.target.value)} />
-            </div>
-            <div>
-              <Label>{t("payments.dialog.payerIban")}</Label>
-              <Input value={formPayerIban} onChange={e => setFormPayerIban(e.target.value)} placeholder={t("payments.dialog.ibanPh")} />
-            </div>
-            <div>
-              <Label>{t("payments.dialog.remittance")}</Label>
-              <Input value={formRemittance} onChange={e => setFormRemittance(e.target.value)} />
-            </div>
-            <div>
-              <Label>{t("payments.dialog.notes")}</Label>
-              <Textarea value={formNotes} onChange={e => setFormNotes(e.target.value)} rows={2} />
-            </div>
-            <div className="flex items-center justify-between">
-              <Label>{t("payments.dialog.autoAllocate")}</Label>
-              <Switch checked={formAutoAllocate} onCheckedChange={setFormAutoAllocate} />
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setAddReceiptOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={handleAddReceipt} disabled={!positiveNumber(formAmount)}>{t("payments.recordCashReceipt")}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <CashReceiptDialog open={canWrite && addReceiptOpen} onOpenChange={setAddReceiptOpen} />
 
       {/* ===== MANUAL ALLOCATION SHEET ===== */}
-      <Dialog open={canWrite && !!allocateReceiptId} onOpenChange={v => { if (!v) { setAllocateReceiptId(null); setAllocAmounts({}); } }}>
+      <Dialog open={canWrite && !!allocReceipt} onOpenChange={v => { if (!v && !allocationSaving) { setAllocateReceiptId(null); setAllocAmounts({}); } }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{t("payments.dialog.manualTitle")}</DialogTitle></DialogHeader>
           {allocReceipt && (
@@ -736,7 +601,30 @@ export default function Payments() {
                 <p className="text-xs text-muted-foreground">{t("payments.dialog.unmatched")}: <span className="font-bold text-warning">{formatCurrency(allocReceipt.unmatchedAmount, allocReceipt.currencyCode)}</span></p>
               </div>
 
-              {allocOpenItems.length === 0 ? (
+              {payerTenantId && allocReceipt.tenantId === payerTenantId && (
+                <p role="status" className="text-sm">{t("payments.dialog.payerLinked")}</p>
+              )}
+              {identifyPayer ? (
+                <>
+                  <FormField label={t("payments.table.tenant")}>
+                    <Select value={payerTenantId} disabled={allocationSaving} onValueChange={id => { setPayerTenantId(id); setPayerLeaseId(""); }}>
+                      <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectTenant")} /></SelectTrigger>
+                      <SelectContent>
+                        {tenants.map(tenant => <SelectItem key={tenant.id} value={tenant.id}>{getTenantFullName(tenant)}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </FormField>
+                  <FormField label={t("payments.dialog.leaseOptional")}>
+                    <Select value={payerLeaseId || "__none__"} onValueChange={id => setPayerLeaseId(id === "__none__" ? "" : id)} disabled={!payerTenantId || allocationSaving}>
+                      <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectLease")} /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__none__">{t("payments.dialog.none")}</SelectItem>
+                        {payerLeases.map(lease => <SelectItem key={lease.id} value={lease.id}>{lease.leaseReference}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </FormField>
+                </>
+              ) : allocOpenItems.length === 0 ? (
                 <p className="text-sm text-muted-foreground">{t("payments.dialog.noOpenItems")}</p>
               ) : (
                 <>
@@ -755,7 +643,7 @@ export default function Payments() {
                             aria-label={`${ri.label} ${t("payments.dialog.amount")}`}
                             aria-invalid={!!issue}
                             aria-describedby={issue ? `allocation-error-${ri.id}` : undefined}
-                            className={`h-8 text-sm ${issue ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                            className={issue ? "border-destructive focus-visible:ring-destructive" : undefined}
                             value={allocAmounts[ri.id] ?? ""}
                             onChange={e => setAllocAmounts(prev => ({ ...prev, [ri.id]: e.target.value }))}
                             placeholder="0.00"
@@ -793,9 +681,15 @@ export default function Payments() {
             </div>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setAllocateReceiptId(null); setAllocAmounts({}); }} disabled={allocationSaving}>{t("action.cancel")}</Button>
-            <Button variant="outline" onClick={handleAutoAllocate} disabled={allocationSaving || allocOpenItems.length === 0}>{t("payments.dialog.autoAllocateBtn")}</Button>
-            <Button onClick={handleManualAllocate} disabled={allocationSaving || allocOpenItems.length === 0 || allocationDraft.issues.size > 0 || allocationDraft.total <= 0 || allocationDraft.total > (allocReceipt?.unmatchedAmount ?? 0)}>{t("payments.dialog.applyManual")}</Button>
+            <Button variant="outline" onClick={() => { setAllocateReceiptId(null); setAllocAmounts({}); }} disabled={allocationSaving}>{t(payerTenantId && !identifyPayer ? "action.close" : "action.cancel")}</Button>
+            {identifyPayer ? (
+              <Button onClick={handleIdentify} disabled={!payerTenantId || allocationSaving}>{t("action.save")}</Button>
+            ) : (
+              <>
+                <Button variant="outline" onClick={handleAutoAllocate} disabled={allocationSaving || allocOpenItems.length === 0}>{t("payments.dialog.autoAllocateBtn")}</Button>
+                <Button onClick={handleManualAllocate} disabled={allocationSaving || allocOpenItems.length === 0 || allocationDraft.issues.size > 0 || allocationDraft.total <= 0 || allocationDraft.total > (allocReceipt?.unmatchedAmount ?? 0)}>{t("payments.dialog.applyManual")}</Button>
+              </>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

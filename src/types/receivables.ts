@@ -29,6 +29,7 @@ export type ReceivableOrigin = "system" | "manual" | "lease-schedule" | "adjustm
 
 export interface ReceivableItem {
   id: string;
+  portfolioId?: string;
   leaseId: string | null;
   tenantId: string | null;
   propertyId: string | null;
@@ -40,6 +41,8 @@ export interface ReceivableItem {
   currencyCode: string;
   expectedAmount: number;
   allocatedAmount: number;
+  /** Non-cash offsets: positive on charges, negative on their source credit. */
+  creditedAmount?: number;
   outstandingAmount: number;
   status: ReceivableItemStatus;
   priority: number; // lower = higher priority for auto-allocation
@@ -58,6 +61,11 @@ export interface ReceivableItem {
 }
 
 // ========== CASH RECEIPT ==========
+
+export interface ReceiptSubmission {
+  receiptId: string;
+  allocationIdFor: (itemId: string) => string;
+}
 
 export type CashReceiptSourceType =
   | "bank-transfer"
@@ -79,6 +87,7 @@ export type CashReceiptStatus =
 
 export interface CashReceipt {
   id: string;
+  portfolioId?: string;
   tenantId: string | null;
   leaseId: string | null;
   propertyId: string | null;
@@ -129,15 +138,16 @@ export interface ReceiptAllocation {
 // ========== HELPER FUNCTIONS ==========
 
 export function computeReceivableStatus(
-  item: Pick<ReceivableItem, "expectedAmount" | "allocatedAmount" | "outstandingAmount" | "dueDate" | "status">,
+  item: Pick<ReceivableItem, "expectedAmount" | "allocatedAmount" | "creditedAmount" | "outstandingAmount" | "dueDate" | "status">,
   asOfDate = localTodayISO(),
 ): ReceivableItemStatus {
   // Don't override manually-set terminal statuses
   if (item.status === "cancelled" || item.status === "disputed" || item.status === "written-off") {
     return item.status;
   }
+  if (item.expectedAmount < 0 && item.outstandingAmount < 0) return "open";
   if (item.outstandingAmount <= 0) return "paid";
-  if (item.allocatedAmount > 0 && item.outstandingAmount > 0) {
+  if (item.allocatedAmount > 0 || (item.creditedAmount ?? 0) > 0) {
     return item.dueDate < asOfDate ? "overdue" : "partially-paid";
   }
   if (item.dueDate < asOfDate) return "overdue";

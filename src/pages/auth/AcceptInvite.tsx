@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, Link } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,7 @@ import { useSettings } from "@/context/SettingsContext";
 export default function AcceptInvite() {
   const { token } = useParams<{ token: string }>();
   const { user } = useAuth();
-  const { refresh, switchPortfolio } = usePortfolio();
+  const { refresh } = usePortfolio();
   const { toast } = useToast();
   const { t } = useSettings();
   const navigate = useNavigate();
@@ -20,8 +20,15 @@ export default function AcceptInvite() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [accepted, setAccepted] = useState(false);
+  const active = useRef({ token, userId: user?.id });
+  active.current = { token, userId: user?.id };
 
   useEffect(() => {
+    setAccepted(false);
+    setInvite(null);
+    setLoading(true);
+    setBusy(false);
     if (!token) { setLoading(false); return; }
     let cancelled = false;
     (async () => {
@@ -37,7 +44,7 @@ export default function AcceptInvite() {
       }
     })();
     return () => { cancelled = true; };
-  }, [token]);
+  }, [token, user?.id]);
 
   if (loading) return <div className="min-h-screen flex items-center justify-center text-muted-foreground">{t("common.loading")}</div>;
 
@@ -59,8 +66,29 @@ export default function AcceptInvite() {
   const alreadyAccepted = !!invite.accepted_at;
   const [descriptionBeforeRole, descriptionAfterRole] = t("invite.description").split("{role}");
 
+  const isCurrent = () => active.current.token === token && active.current.userId === user?.id;
+
+  const openPortfolio = async () => {
+    setBusy(true);
+    try {
+      await refresh(invite.portfolio_id);
+      if (!isCurrent()) return;
+      toast({ title: t("invite.joined") });
+      navigate("/", { replace: true });
+    } catch (loadError) {
+      if (!isCurrent()) return;
+      toast({
+        title: t("invite.refreshFailed"),
+        description: loadError instanceof Error ? loadError.message : String(loadError),
+        variant: "destructive",
+      });
+    } finally {
+      if (isCurrent()) setBusy(false);
+    }
+  };
+
   const accept = async () => {
-    if (!token) return;
+    if (!token || busy) return;
     if (!user) {
       navigate(`/signup?invite=${token}`);
       return;
@@ -75,9 +103,18 @@ export default function AcceptInvite() {
       let acceptanceError: string | null = null;
       try {
         const result = await supabase.rpc("accept_portfolio_invitation", { _token: token });
+        if (!isCurrent()) return;
+        // PostgREST reports transport failures with status 0. A database
+        // rejection is final, even if the user already belongs to the portfolio.
+        if (result.error && (result.error.code || result.status !== 0)) {
+          toast({ title: t("invite.joinFailed"), description: result.error.message, variant: "destructive" });
+          return;
+        }
         joinedPortfolioId = result.error ? null : result.data;
         acceptanceError = result.error?.message ?? null;
       } catch (error) {
+        if (!isCurrent()) return;
+        if (error && typeof error === "object" && "code" in error && error.code) throw error;
         acceptanceError = error instanceof Error ? error.message : String(error);
       }
       if (joinedPortfolioId && joinedPortfolioId !== invite.portfolio_id) {
@@ -85,49 +122,36 @@ export default function AcceptInvite() {
         return;
       }
       if (!joinedPortfolioId) {
-        let membership: { portfolio_id: string } | null = null;
-        let membershipError: string | null = null;
+        let verified = false;
         try {
-          const result = await supabase
-            .from("portfolio_members")
-            .select("portfolio_id")
-            .eq("portfolio_id", invite.portfolio_id)
-            .eq("user_id", user.id)
-            .maybeSingle();
-          membership = result.data;
-          membershipError = result.error?.message ?? null;
+          const [membership, preview] = await Promise.all([
+            supabase.from("portfolio_members").select("portfolio_id, role")
+              .eq("portfolio_id", invite.portfolio_id).eq("user_id", user.id).maybeSingle(),
+            supabase.rpc("get_portfolio_invitation", { _token: token }),
+          ]);
+          if (!isCurrent()) return;
+          if (membership.error || preview.error) throw new Error(membership.error?.message ?? preview.error?.message);
+          const confirmed = preview.data?.[0];
+          verified = !!confirmed?.accepted_at && confirmed.id === invite.id
+            && confirmed.portfolio_id === invite.portfolio_id && confirmed.role === invite.role
+            && confirmed.email.toLowerCase() === invite.email.toLowerCase()
+            && membership.data?.portfolio_id === invite.portfolio_id && membership.data.role === invite.role;
         } catch (error) {
-          membershipError = error instanceof Error ? error.message : String(error);
-        }
-        if (membershipError) {
-          toast({ title: t("invite.verifyFailed"), description: `${acceptanceError ?? t("invite.noAcceptanceResponse")}; ${t("invite.membershipCheckFailed").replace("{error}", membershipError)}`, variant: "destructive" });
+          if (!isCurrent()) return;
+          toast({ title: t("invite.verifyFailed"), description: error instanceof Error ? error.message : String(error), variant: "destructive" });
           return;
         }
-        if (membership?.portfolio_id !== invite.portfolio_id) {
+        if (!verified) {
           toast({ title: t("invite.joinFailed"), description: acceptanceError ?? t("invite.acceptFailed"), variant: "destructive" });
           return;
         }
-        joinedPortfolioId = invite.portfolio_id;
       }
-      try {
-        await refresh();
-      } catch (loadError) {
-        switchPortfolio(joinedPortfolioId);
-        toast({
-          title: t("invite.refreshFailed"),
-          description: loadError instanceof Error ? loadError.message : String(loadError),
-          variant: "destructive",
-        });
-        navigate("/", { replace: true });
-        return;
-      }
-      switchPortfolio(joinedPortfolioId);
-      toast({ title: t("invite.joined") });
-      navigate("/", { replace: true });
+      setAccepted(true);
+      await openPortfolio();
     } catch (error) {
       toast({ title: t("invite.joinFailed"), description: error instanceof Error ? error.message : String(error), variant: "destructive" });
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   };
 
@@ -143,7 +167,8 @@ export default function AcceptInvite() {
         <CardContent className="space-y-3">
           {expired && <p className="text-sm text-destructive">{t("invite.expired")}</p>}
           {alreadyAccepted && <p className="text-sm text-muted-foreground">{t("invite.alreadyAccepted")}</p>}
-          {!expired && !alreadyAccepted && (
+          {accepted && <Button className="w-full" onClick={openPortfolio} disabled={busy}>{busy ? t("common.loading") : t("common.retry")}</Button>}
+          {!accepted && !expired && !alreadyAccepted && (
             user ? (
               <Button className="w-full" onClick={accept} disabled={busy}>{busy ? t("invite.joining") : t("invite.accept")}</Button>
             ) : (

@@ -9,6 +9,7 @@ import type {
   CostCategory, CostEntry, AllocationRule, AllocationRuleUnitShare, CostAllocationResult,
 } from "@/types/costs";
 import type { ChargesReconciliation } from "@/types/chargesReconciliation";
+import type { ReconciliationBreakdown } from "@/lib/chargesReconciliation";
 import { isMainLeaseUnit } from "@/lib/leaseAssignments";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 
@@ -69,7 +70,14 @@ function toRow(
   // Derive new-schema fields from legacy compatibility shims, then drop the
   // legacy columns so we never try to persist them.
   if (table === "leases") {
-    if (row.end_date === "") row.end_date = null;
+    for (const key of [
+      "end_date", "signed_date", "pre_notice_end_date", "notice_date", "intended_move_out_date",
+      "move_in_scheduled_date", "move_in_actual_date", "move_out_scheduled_date", "move_out_actual_date",
+      "advance_payment_date", "advance_allocation_start_date", "indexation_base_date",
+    ]) {
+      const value = row[key];
+      if (typeof value === "string" && !value.trim()) row[key] = null;
+    }
     if (!("tenant_ids" in row) || row.tenant_ids == null) {
       const tIds = [fields.primaryTenantId, ...(Array.isArray(fields.coTenantIds) ? fields.coTenantIds : [])].filter(
         (x: unknown): x is string => typeof x === "string" && x.length > 0,
@@ -293,6 +301,8 @@ async function writeLeaseWithLegacyFallback<T>(
   return explainMissingEndDateMigration(await write(legacyRow));
 }
 
+export class VersionConflictError extends Error {}
+
 export const mirror = {
   async insertReturningAsync<T>(table: SupabaseTable, obj: object, portfolioId: string): Promise<T> {
     const id = (obj as { id?: unknown }).id;
@@ -355,6 +365,9 @@ export const mirror = {
     let query = repositoryClient.from(table).update(row).eq("id", id);
     if (expectedUpdatedAt) query = query.eq("updated_at", expectedUpdatedAt);
     const response = await query.select("*");
+    if (expectedUpdatedAt && !response.error && response.data?.length === 0) {
+      throw new VersionConflictError(`No ${table} row was updated for id ${id}. Reload and retry.`);
+    }
     const error = response.error ?? (!confirmsRows(response.data, [id], () => true)
       ? new Error(`No ${table} row was updated for id ${id}. Reload and retry.`)
       : null);
@@ -527,9 +540,16 @@ export async function saveLeaseWithTenantStatuses(
   expectedLeaseUpdatedAt: string,
   statusReason: string | null = null,
   statusNotes: string | null = null,
+  operationsOnly = false,
 ): Promise<{ lease: Lease; tenants: Tenant[] }> {
+  // The displayed lifecycle may include a projected expiry. A handover
+  // update must not attempt to persist that stage or its derived end reason.
+  const fields = operationsOnly ? {
+    id: lease.id, propertyId: lease.propertyId, returnStatus: lease.returnStatus, returnNotes: lease.returnNotes,
+    moveInChecklist: lease.moveInChecklist, moveOutChecklist: lease.moveOutChecklist,
+  } : lease;
   const { data, error } = await supabase.rpc("client_save_lease_metadata", {
-    p_lease: toRow(lease, portfolioId, TABLES.leases),
+    p_lease: toRow(fields, portfolioId, TABLES.leases),
     p_tenants: tenants.map(({ item, expectedUpdatedAt }) => ({
       id: item.id, status: item.status, expected_updated_at: expectedUpdatedAt,
     })),
@@ -654,10 +674,13 @@ export async function closeLeaseAtomically(
     if (error.code === "PGRST202" || error.code === "42883") {
       throw new Error("Leases cannot be closed until the atomic lease closure database migration is applied.");
     }
-    throw error;
+    throw Object.assign(new Error(error.message), error);
   }
   if (!data || typeof data !== "object" || Array.isArray(data) ||
       !data.lease || typeof data.lease !== "object" || Array.isArray(data.lease) ||
+      data.lease.id !== lease.id || data.lease.portfolio_id !== portfolioId ||
+      data.lease.lifecycle_stage !== lease.lifecycleStage || data.lease.end_date !== lease.endDate ||
+      typeof data.lease.updated_at !== "string" ||
       !Array.isArray(data.assignments) || !Array.isArray(data.amendments) ||
       !Array.isArray(data.units) || !Array.isArray(data.tenants)) {
     throw new Error("The database did not confirm the lease closure. Reload before retrying.");
@@ -745,15 +768,18 @@ export async function saveAllocationRuleWithShares(
 }
 
 export async function createChargesReconciliation(
-  reconciliation: ChargesReconciliation,
+  reconciliation: ChargesReconciliation & { sourceVersions?: ReconciliationBreakdown["sourceVersions"] },
   receivable: ReceivableItem | null,
   portfolioId: string,
-): Promise<{ reconciliation: ChargesReconciliation; receivable: ReceivableItem | null }> {
+): Promise<{ reconciliation: ChargesReconciliation; receivable: ReceivableItem | null; creditedItems: ReceivableItem[] }> {
   const { data, error } = await supabase.rpc("client_create_charges_reconciliation", {
     p_reconciliation: toRow(reconciliation, portfolioId, TABLES.chargesReconciliations),
     p_receivable: receivable ? toRow(receivable, portfolioId, TABLES.receivableItems) : null,
   });
   if (error) {
+    if (error.code === "40001" || error.code === "55P03") {
+      throw Object.assign(new Error(error.message), { code: error.code });
+    }
     if (error.code === "PGRST202" || error.code === "42883") {
       throw new Error("Charges cannot be reconciled until the atomic reconciliation database migration is applied.");
     }
@@ -762,14 +788,24 @@ export async function createChargesReconciliation(
   if (!data || typeof data !== "object" || Array.isArray(data) ||
       !data.reconciliation || typeof data.reconciliation !== "object" || Array.isArray(data.reconciliation) ||
       data.reconciliation.id !== reconciliation.id || data.reconciliation.portfolio_id !== portfolioId ||
+      (reconciliation.provisionsBilled != null && data.reconciliation.provisions_billed !== reconciliation.provisionsBilled) ||
       (receivable ? !data.receivable || typeof data.receivable !== "object" || Array.isArray(data.receivable) ||
         data.receivable.id !== receivable.id || data.receivable.portfolio_id !== portfolioId ||
         data.receivable.lease_id !== receivable.leaseId : data.receivable != null)) {
     throw new Error("The database did not confirm the reconciliation and adjustment receivable. Reload before retrying.");
   }
+  const credited = data.credited_items ?? [];
+  if (!Array.isArray(credited) || credited.some(item =>
+    !item || typeof item !== "object" || Array.isArray(item) || typeof item.id !== "string"
+    || item.portfolio_id !== portfolioId || item.lease_id !== reconciliation.leaseId
+    || item.tenant_id !== receivable?.tenantId || item.currency_code !== receivable?.currencyCode
+    || item.item_type !== "charges" || reconciliation.resolution !== "carry-forward")) {
+    throw new Error("The database returned unexpected charge credits. Reload before retrying.");
+  }
   return {
     reconciliation: fromRow<ChargesReconciliation>(data.reconciliation as Record<string, unknown>),
     receivable: data.receivable ? fromRow<ReceivableItem>(data.receivable as Record<string, unknown>) : null,
+    creditedItems: credited.map(row => fromRow<ReceivableItem>(row as Record<string, unknown>)),
   };
 }
 
@@ -847,6 +883,26 @@ export async function saveAmendmentWithChanges(
     amendment: fromRow<LeaseAmendment>(data.amendment as Record<string, unknown>),
     changes: data.changes.map(row => fromRow<LeaseAmendmentChange>(row as Record<string, unknown>)),
   };
+}
+
+export async function loadTenantSnapshot(tenantId: string, portfolioId: string): Promise<Tenant> {
+  const { data, error } = await supabase.from(TABLES.tenants).select("*")
+    .eq("id", tenantId).eq("portfolio_id", portfolioId).single();
+  if (error) throw new Error(error.message);
+  if (!data || data.id !== tenantId || data.portfolio_id !== portfolioId || !data.updated_at) {
+    throw new Error("The database did not confirm this tenant.");
+  }
+  return fromRow<Tenant>(data);
+}
+
+export async function loadLeaseSnapshot(leaseId: string, portfolioId: string): Promise<Lease> {
+  const { data, error } = await supabase.from(TABLES.leases).select("*")
+    .eq("id", leaseId).eq("portfolio_id", portfolioId).single();
+  if (error) throw new Error(error.message);
+  if (!data || data.id !== leaseId || data.portfolio_id !== portfolioId || !data.updated_at) {
+    throw new Error("The database did not confirm this lease. Reload before editing it.");
+  }
+  return fromRow<Lease>(data);
 }
 
 export async function loadLeaseReceivables(leaseId: string, portfolioId: string): Promise<ReceivableItem[]> {
@@ -1014,6 +1070,9 @@ export async function saveReceiptAllocations(
   portfolioId: string,
   expectedReceiptUpdatedAt?: string,
 ): Promise<{ receipt: CashReceipt; receivables: ReceivableItem[]; allocations: ReceiptAllocation[] }> {
+  if (receipt.portfolioId && receipt.portfolioId !== portfolioId) {
+    throw new Error("The receipt belongs to a different portfolio.");
+  }
   const { data, error } = await supabase.rpc("client_save_receipt_allocations", {
     p_receipt: toRow(receipt, portfolioId, TABLES.cashReceipts),
     p_receivables: receivables.map(({ item, expectedUpdatedAt }) => ({
@@ -1041,6 +1100,9 @@ export async function saveReceiptAllocations(
   const isRow = (row: unknown): row is Record<string, unknown> =>
     !!row && typeof row === "object" && !Array.isArray(row);
   if (data.receipt.id !== receipt.id ||
+      (data.receipt.portfolio_id != null && data.receipt.portfolio_id !== portfolioId) ||
+      (receipt.tenantId != null && data.receipt.tenant_id !== receipt.tenantId) ||
+      (receipt.leaseId != null && data.receipt.lease_id !== receipt.leaseId) ||
       new Set(data.receivables.map(row => isRow(row) ? row.id : null)).size !== expectedItems.size ||
       data.receivables.some(row => !isRow(row) || typeof row.id !== "string"
         || !expectedItems.has(row.id)) ||

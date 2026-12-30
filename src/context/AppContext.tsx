@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useMemo, useEffect, useRef } from "react";
-import { Property, Unit, UnitStatus, Tenant, Lease, Guarantee, getTenantFullName } from "@/types";
+import { Property, Unit, UnitStatus, Tenant, Lease, Guarantee, advanceLeaseLifecycle, computeGuaranteeStatus, getTenantFullName } from "@/types";
+import { useBusinessNow } from "@/hooks/use-business-now";
 import type { LeaseUnitAssignment, PropertyOwner, PropertyOwnerLink, PropertyOwnerType } from "@/types";
 import { ReceivableItem, CashReceipt, ReceiptAllocation, computeReceivableStatus, computeReceiptStatus, isReceiptAllocatable } from "@/types/receivables";
 import { groupReceivableBalances } from "@/lib/receivableBalances";
@@ -18,13 +19,14 @@ import {
   getOpenEndedReceivableThroughDate,
   getLeaseBillingSlotKey,
 } from "@/lib/leaseReceivables";
+import { protectedBill } from "@/lib/leaseBillingCoverage";
 import { computeAllocations } from "@/lib/costAllocation";
 import { validRecoverablePercentage } from "@/lib/costRecovery";
 import { positiveMoneyCents } from "@/lib/validation";
 import { GuaranteeAlreadyExistsError } from "@/lib/guaranteeValidation";
 import { usePortfolio } from "@/context/PortfolioContext";
 import { useSettings } from "@/context/SettingsContext";
-import { loadPortfolio, loadLeaseReceivables, mirror, newId, TABLES, createLeaseWithSchedule, saveLeaseWithTenantStatuses, saveLeaseWithAssignments, closeLeaseAtomically, deleteLeaseAtomically, deleteDraftAmendment, changeAmendmentStatus, saveAllocationRuleWithShares, saveCostEntryWithAllocations, saveReceiptAllocations, createChargesReconciliation, deleteChargesReconciliation as deleteChargesReconciliationPersisted, saveAmendmentWithChanges, activateAmendmentWithSchedule, setPropertyOwnerLinksPersisted, savePropertyWithOwnersPersisted as savePropertyWithOwnersRpc } from "@/lib/repo";
+import { loadPortfolio, loadTenantSnapshot, loadLeaseSnapshot, loadLeaseReceivables, mirror, newId, TABLES, createLeaseWithSchedule, saveLeaseWithTenantStatuses, saveLeaseWithAssignments, closeLeaseAtomically, deleteLeaseAtomically, deleteDraftAmendment, changeAmendmentStatus, saveAllocationRuleWithShares, saveCostEntryWithAllocations, saveReceiptAllocations, createChargesReconciliation, deleteChargesReconciliation as deleteChargesReconciliationPersisted, saveAmendmentWithChanges, activateAmendmentWithSchedule, setPropertyOwnerLinksPersisted, savePropertyWithOwnersPersisted as savePropertyWithOwnersRpc } from "@/lib/repo";
 import { useToast } from "@/hooks/use-toast";
 import { canWritePortfolioData } from "@/hooks/use-portfolio-write-access";
 import { deriveTenantStatusFromLeases } from "@/lib/tenantStatus";
@@ -97,10 +99,13 @@ interface PropertyStats {
   occupancyRate: number;
 }
 
+type TenantUpdate = Pick<Tenant, "id" | "updatedAt"> & Partial<Tenant>;
+
 interface AppState {
   loading: boolean;
   loadError: string | null;
   retryLoad: () => void;
+  refreshLease: (leaseId: string) => Promise<void>;
   properties: Property[];
   propertyOwners: PropertyOwner[];
   propertyOwnerLinks: PropertyOwnerLink[];
@@ -144,7 +149,8 @@ interface AppState {
 
   // Tenant CRUD
   addTenantPersisted: (t: Omit<Tenant, "id" | "createdAt" | "updatedAt">) => Promise<Tenant>;
-  updateTenantPersisted: (t: Tenant) => Promise<void>;
+  updateTenantPersisted: (t: TenantUpdate) => Promise<void>;
+  refreshTenant: (id: string) => Promise<Tenant>;
   deleteTenantPersisted: (id: string) => Promise<void>;
 
   // Lease CRUD
@@ -182,6 +188,7 @@ interface AppState {
 
   // Cash Receipts
   createCashReceiptPersisted: (r: Omit<CashReceipt, "id" | "createdAt" | "updatedAt">, autoAllocateFlag?: boolean) => Promise<CashReceipt>;
+  identifyCashReceipt: (receipt: CashReceipt, tenantId: string, lease?: Lease) => Promise<CashReceipt>;
   
   // Allocation
   allocateCashReceipt: (receiptId: string, manualAllocations: { receivableItemId: string; amount: number; notes?: string }[]) => Promise<void>;
@@ -273,6 +280,7 @@ interface AppState {
   applyChargesReconciliation: (args: {
     leaseId: string;
     window: ReconciliationWindow;
+    preview?: ReconciliationBreakdown;
     resolution: ReconciliationResolution;
     notes?: string;
   }) => Promise<ChargesReconciliation | null>;
@@ -296,6 +304,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const reportedAmendmentActivationErrors = useRef(new Set<string>());
   const activePortfolioId = useRef(currentPortfolioId);
   activePortfolioId.current = currentPortfolioId;
+  const loadGeneration = useRef(0);
   const retryLoad = useCallback(() => setLoadAttempt(attempt => attempt + 1), []);
 
   const [properties, setProperties] = useState<Property[]>([]);
@@ -304,7 +313,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [units, setUnits] = useState<Unit[]>([]);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [leases, setLeases] = useState<Lease[]>([]);
-  const [guarantees, setGuarantees] = useState<Guarantee[]>([]);
+  const [storedGuarantees, setGuarantees] = useState<Guarantee[]>([]);
+  const businessNow = useBusinessNow();
+  const guarantees = useMemo(() => {
+    // Historical records can contain a future release. Keep the original date
+    // editable, but don't close the outstanding deposit before the property day.
+    if (!storedGuarantees.some(g => g.releaseDate)) return storedGuarantees;
+    const propertyById = new Map(properties.map(p => [p.id, p]));
+    const propertyByLease = new Map(leases.map(l => [l.id, propertyById.get(l.propertyId)]));
+    const effective = storedGuarantees.map(g => {
+      if (!g.releaseDate || g.releaseDate <= propertyBusinessDateISO(propertyByLease.get(g.leaseId), businessNow)) return g;
+      return { ...g, status: computeGuaranteeStatus({ ...g, releaseDate: null }) };
+    });
+    return effective.some((g, i) => g !== storedGuarantees[i]) ? effective : storedGuarantees;
+  }, [storedGuarantees, leases, properties, businessNow]);
   const [leaseUnitAssignments, setLeaseUnitAssignments] = useState<LeaseUnitAssignment[]>([]);
   const [amendments, setAmendments] = useState<LeaseAmendment[]>([]);
   const [amendmentChanges, setAmendmentChanges] = useState<LeaseAmendmentChange[]>([]);
@@ -322,6 +344,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Hydrate from DB whenever the active portfolio changes.
   useEffect(() => {
+    loadGeneration.current += 1;
     let cancelled = false;
     // While the portfolio list is still being fetched, stay in loading
     // state and don't clear data — prevents a flash of "no portfolio".
@@ -571,7 +594,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTenants(prev => [...prev, saved]);
     return saved;
   }, [currentPortfolioId]);
-  const updateTenantPersisted = useCallback(async (t: Tenant) => {
+  const refreshTenant = useCallback(async (id: string) => {
+    if (!currentPortfolioId) throw new Error("No portfolio selected.");
+    const generation = loadGeneration.current;
+    const latest = await loadTenantSnapshot(id, currentPortfolioId);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) {
+      throw new Error("Portfolio changed while reloading the tenant.");
+    }
+    setTenants(prev => prev.map(row => row.id === id ? latest : row));
+    return latest;
+  }, [currentPortfolioId]);
+  const updateTenantPersisted = useCallback(async (t: TenantUpdate) => {
     const saved = await mirror.updateReturningAsync<Tenant>(TABLES.tenants, t.id, t, t.updatedAt);
     setTenants(prev => prev.map(x => x.id === t.id ? saved : x));
   }, []);
@@ -639,7 +672,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       }
     }
-    const created: Lease = { ...l, payerAccounts, id: genId("l"), createdAt: ts, updatedAt: ts };
+    const created: Lease = { ...l, keys: l.keys ?? [], payerAccounts, id: genId("l"), createdAt: ts, updatedAt: ts };
     const assignmentDrafts = options.receivableAssignments?.length
       ? options.receivableAssignments
       : created.unitId
@@ -653,14 +686,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       rentShare: draft.rentShare, chargesShare: draft.chargesShare, notes: "",
       createdAt: ts, updatedAt: ts,
     }));
-    // Auto-generate the monthly rent/charges receivables, plus a prepayment
-    // CashReceipt + allocations if the lease carries an advance. This is what
-    // makes "Rent paid until X" real — the prepayment satisfies actual receivables
-    // instead of being a phantom discount on the lease record.
     const property = properties.find(p => p.id === created.propertyId);
     if (!property) throw new Error("Lease property was not found. Reload before creating the lease.");
     const currencyCode = property.currencyCode;
     const billingToday = propertyBusinessDateISO(property);
+    const closed = created.lifecycleStage === "ended" || created.lifecycleStage === "terminated";
+    if (closed && (!created.endDate || created.endDate < created.startDate || created.endDate > billingToday)) {
+      throw new Error("A closed lease needs an end date between the lease start and today.");
+    }
+    if (closed && created.moveInActualDate && (created.endDate < created.moveInActualDate ||
+        (created.moveOutActualDate && created.moveOutActualDate < created.moveInActualDate))) {
+      throw new Error(t("validation.dates.moveOutBeforeMoveIn"));
+    }
     const receivableAssignments = assignments;
     const historicalResult = options.historicalPaidBackfill
       ? generateHistoricalPaidLeaseReceivables(created, {
@@ -680,7 +717,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       ...receivableItems.filter(item => item.origin === "lease-schedule").map(getLeaseBillingSlotKey),
       ...historical.map(getLeaseBillingSlotKey),
     ]);
-    const scheduledResult = generateLeaseReceivables(created, {
+    // A closed import gets exactly one complete service schedule. Only the
+    // explicitly backfilled, strictly past-due slots above count as paid.
+    const scheduledResult = generateLeaseReceivables(closed ? {
+      ...created, lifecycleStage: "active", moveOutScheduledDate: null, intendedMoveOutDate: null,
+    } : created, {
       currencyCode,
       genId,
       today: billingToday,
@@ -712,17 +753,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!original.updatedAt) throw new Error("Tenant version is missing. Reload before creating this lease.");
         return { tenant, expectedUpdatedAt: original.updatedAt };
       });
+    const generation = loadGeneration.current;
     const saved = await createLeaseWithSchedule(created, assignments, receivables, changedTenants, currentPortfolioId);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return saved.lease;
     const savedTenants = new Map(saved.tenants.map(tenant => [tenant.id, tenant]));
     setLeases(prev => [...prev, saved.lease]);
-    setTenants(nextTenants.map(tenant => savedTenants.get(tenant.id) ?? tenant));
+    setTenants(prev => prev.map(tenant => savedTenants.get(tenant.id) ?? tenant));
     setLeaseUnitAssignments(prev => [...prev, ...saved.assignments]);
     if (saved.receivables.length > 0) setReceivableItems(prev => [...prev, ...saved.receivables]);
     return saved.lease;
-  }, [properties, tenants, leases, units, currentPortfolioId, receivableLeadDays, receivableItems]);
+  }, [properties, tenants, leases, units, currentPortfolioId, receivableLeadDays, receivableItems, t]);
   const applyLeaseUpdate = useCallback((lease: Lease) => {
     setLeases(prev => prev.map(item => item.id === lease.id ? lease : item));
   }, []);
+  const refreshLease = useCallback(async (leaseId: string) => {
+    if (!currentPortfolioId) throw new Error("Select a portfolio before refreshing a lease.");
+    const portfolioId = currentPortfolioId;
+    const generation = loadGeneration.current;
+    const saved = await loadLeaseSnapshot(leaseId, portfolioId);
+    if (activePortfolioId.current !== portfolioId || generation !== loadGeneration.current) return;
+    // A reverted signature can withdraw bills in the document transaction.
+    if (saved.lifecycleStage === "pending-signature") retryLoad();
+    setLeases(prev => prev.map(item => {
+      if (item.id !== leaseId || Date.parse(saved.updatedAt) < Date.parse(item.updatedAt)) return item;
+      return { ...item, ...saved };
+    }));
+  }, [currentPortfolioId, retryLoad]);
   const updateLeasePersisted = useCallback(async (l: Lease, statusReason: string | null = null, statusNotes: string | null = null) => {
     if (!currentPortfolioId) throw new Error("Select a portfolio before editing a lease.");
     const patched = { ...l, updatedAt: now() };
@@ -731,16 +787,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (old.lifecycleStage !== patched.lifecycleStage && (patched.lifecycleStage === "ended" || patched.lifecycleStage === "terminated")) {
       throw new Error("Use the lease end or termination action to close a lease.");
     }
+    const changed = (Object.keys(l) as (keyof Lease)[]).filter(key => l[key] !== old[key] && key !== "updatedAt");
+    if (changed.length && changed.every(key => ["returnStatus", "returnNotes", "moveInChecklist", "moveOutChecklist"].includes(key))) {
+      const generation = loadGeneration.current;
+      const saved = await saveLeaseWithTenantStatuses(l, [], currentPortfolioId, l.updatedAt, null, null, true);
+      if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return;
+      applyLeaseUpdate(advanceLeaseLifecycle(saved.lease, businessDateForLease(l.id, leases, properties)));
+      return;
+    }
     const affected = [old.primaryTenantId, ...old.coTenantIds, patched.primaryTenantId, ...patched.coTenantIds];
     const nextTenants = reconcileTenantStatuses(affected, leases.map(item => item.id === l.id ? patched : item), tenants);
     const changedTenants = nextTenants
       .map((item, index) => ({ item, expectedUpdatedAt: tenants[index].updatedAt, changed: item !== tenants[index] }))
       .filter(item => item.changed);
+    const generation = loadGeneration.current;
     const saved = await saveLeaseWithTenantStatuses(patched, changedTenants, currentPortfolioId, old.updatedAt, statusReason, statusNotes);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return;
     const persistedTenants = new Map(saved.tenants.map(item => [item.id, item]));
     applyLeaseUpdate(saved.lease);
-    setTenants(nextTenants.map(item => persistedTenants.get(item.id) ?? item));
-  }, [leases, tenants, currentPortfolioId, applyLeaseUpdate]);
+    if (old.lifecycleStage === "signed" && ["draft", "pending-signature"].includes(saved.lease.lifecycleStage)) retryLoad();
+    setTenants(prev => prev.map(item => persistedTenants.get(item.id) ?? item));
+  }, [leases, tenants, properties, currentPortfolioId, applyLeaseUpdate, retryLoad]);
   const updateLeaseWithAssignmentsPersisted = useCallback(async (l: Lease, draft: LeaseAssignmentDraft[]) => {
     if (!currentPortfolioId) throw new Error("Select a portfolio before editing a lease.");
     const old = leases.find(item => item.id === l.id);
@@ -779,9 +846,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         notes: "", createdAt: ts, updatedAt: ts,
       } satisfies LeaseUnitAssignment;
     });
-    const retained = existing.filter(item => !matched.has(item.id)).map(item => {
-      if (item.endDate && item.endDate < today) return item;
-      return { ...item, endDate: item.startDate > today ? item.startDate : today };
+    const retained = existing.flatMap(item => {
+      if (matched.has(item.id)) return [];
+      if (item.endDate && item.endDate < today) return [item];
+      // The RPC verifies each omitted draft row against the original snapshot.
+      // End dates are inclusive, so closing it on its start date still bills a day.
+      if (old.lifecycleStage === "draft" && l.lifecycleStage === "draft") return [];
+      return [{ ...item, endDate: item.startDate > today ? item.startDate : today }];
     });
     const assignments = [...edited, ...retained];
     const scheduleFields = [
@@ -793,13 +864,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       "intendedMoveOutDate", "moveOutScheduledDate", "moveOutActualDate",
     ] as const;
     const oldAssignmentsById = new Map(existing.map(item => [item.id, item]));
-    const assignmentsChanged = assignments.some(item => {
+    const assignmentsChanged = assignments.length !== existing.length || assignments.some(item => {
       const prior = oldAssignmentsById.get(item.id);
       return !prior || prior.unitId !== item.unitId || prior.startDate !== item.startDate ||
         prior.endDate !== item.endDate || prior.rentShare !== item.rentShare ||
         prior.chargesShare !== item.chargesShare;
     });
     const billingChanged = assignmentsChanged || scheduleFields.some(key => old[key] !== l[key]);
+    if (billingChanged && (old.lifecycleStage === "ended" || old.lifecycleStage === "terminated")) {
+      throw new Error(t("lease.closure.finalSchedule"));
+    }
     const oldScheduled = receivableItems.filter(item => item.leaseId === l.id && item.origin === "lease-schedule");
     const changedLeaseDates = (["startDate", "endDate", "intendedMoveOutDate", "moveOutScheduledDate", "moveOutActualDate"] as const)
       .flatMap(key => old[key] === l[key] ? [] : [old[key], l[key]]);
@@ -815,33 +889,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       .filter((date): date is string => !!date && date < today)
       .sort()[0];
     const scheduleFrom = earlierCutoff ?? today;
+    const linked = new Set(allocationsState.map(item => item.receivableItemId));
     const protectedFutureReceivables = billingChanged && oldScheduled.some(item =>
-      item.dueDate >= scheduleFrom && (
-        item.status !== "open" && item.status !== "overdue" ||
-        item.allocatedAmount > 0 || allocationsState.some(allocation => allocation.receivableItemId === item.id)
-      ),
-    );
+      item.dueDate >= scheduleFrom && protectedBill(item, linked));
     let unassignedCycleStarts: string[] = [];
     const schedule = billingChanged ? (() => {
       const property = properties.find(item => item.id === l.propertyId);
       if (!property) throw new Error("Lease property was not found. Reload before editing.");
       const regeneratedResult = generateLeaseReceivables(l, {
         currencyCode: property.currencyCode, genId, today,
-        leadDays: receivableLeadDays, assignments,
-        units,
-        openEndedThroughDate: l.endDate ? undefined : getOpenEndedReceivableThroughDate(
-          today, l.rentFormula, l.startDate, receivableLeadDays, l.dueDayOfMonth,
-        ),
+        leadDays: receivableLeadDays,
+        history: { assignments, units, amendments, amendmentChanges },
+        replacement: {
+          fromDate: scheduleFrom, existing: oldScheduled, linked, previousLease: old,
+          conflictMessage: t("leases.incompatibleBill"),
+        },
       });
       unassignedCycleStarts = regeneratedResult.unassignedCycleStarts;
-      const regenerated = regeneratedResult.receivables;
+      const { receivables: regenerated, segmentStart } = regeneratedResult;
+      const fromDate = segmentStart && segmentStart > l.startDate && segmentStart > scheduleFrom
+        ? segmentStart : scheduleFrom;
       const planned = reconcileActivatedAmendmentReceivables(
-        receivableItems, regenerated, l.id, scheduleFrom,
-        new Set(allocationsState.map(item => item.receivableItemId)),
+        receivableItems, regenerated, l.id, fromDate, linked, segmentStart,
       );
       return {
-        fromDate: scheduleFrom,
-        expected: oldScheduled.filter(item => item.dueDate >= scheduleFrom),
+        fromDate,
+        expected: oldScheduled.filter(item => item.dueDate >= fromDate),
         removed: planned.removedReceivables,
         fresh: planned.freshReceivables,
       };
@@ -865,19 +938,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const changedTenants = nextTenants
       .map((item, index) => ({ item, expectedUpdatedAt: tenants[index].updatedAt, changed: item !== tenants[index] }))
       .filter(item => item.changed);
+    const generation = loadGeneration.current;
     const saved = await saveLeaseWithAssignments(l, changedTenants, existing, assignments, currentPortfolioId, l.updatedAt, schedule);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return;
     applyLeaseUpdate(saved.lease);
     const persistedTenants = new Map(saved.tenants.map(item => [item.id, item]));
-    setTenants(nextTenants.map(item => persistedTenants.get(item.id) ?? item));
+    setTenants(prev => prev.map(item => persistedTenants.get(item.id) ?? item));
     setLeaseUnitAssignments(prev => [...prev.filter(item => item.leaseId !== l.id), ...saved.assignments]);
     if (schedule) {
       const removedIds = new Set(saved.removedReceivableIds);
       setReceivableItems(prev => [...prev.filter(item => !removedIds.has(item.id)), ...saved.receivables]);
+      // Applying a carry-forward also changes its source, outside the returned schedule.
+      if (saved.receivables.some(row => row.creditedAmount)) retryLoad();
       if (protectedFutureReceivables) {
         toast({ title: t("leases.futureReceivablesReview"), description: t("leases.futureReceivablesPreserved") });
       }
     }
-  }, [leases, tenants, leaseUnitAssignments, receivableItems, allocationsState, properties, units, receivableLeadDays, currentPortfolioId, applyLeaseUpdate, toast, t]);
+  }, [leases, tenants, leaseUnitAssignments, receivableItems, allocationsState, properties, units, amendments, amendmentChanges, receivableLeadDays, currentPortfolioId, applyLeaseUpdate, retryLoad, toast, t]);
   const finalizeLeasePersisted = useCallback(async (
     lease: Lease,
     options: { freeUnits?: boolean; vacancyDate?: string; historyReason?: string; historyNotes?: string } = {},
@@ -888,17 +965,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const priorLease = leases.find(item => item.id === lease.id);
     if (!priorLease) throw new Error("Lease not found");
     const vacancyDate = options.vacancyDate ?? lease.moveOutActualDate ?? lease.endDate;
-    if (!vacancyDate) throw new Error("An end date is required");
-    if (vacancyDate < lease.startDate) throw new Error("The end date cannot precede the lease start date");
+    if (!vacancyDate || !lease.endDate) throw new Error("An end date is required");
+    const departureDates = [vacancyDate, lease.endDate, lease.moveOutActualDate].filter((date): date is string => !!date);
+    if (departureDates.some(date => date < priorLease.startDate)) throw new Error("The end date cannot precede the lease start date");
+    const arrival = priorLease.moveInActualDate;
+    if (arrival && departureDates.some(date => date < arrival)) throw new Error(t("validation.dates.moveOutBeforeMoveIn"));
+    if (lease.moveOutActualDate && priorLease.moveOutScheduledDate && lease.moveOutActualDate < priorLease.moveOutScheduledDate) {
+      throw new Error(t("validation.dates.moveOutActualBeforeScheduled"));
+    }
     const today = businessDateForLease(lease.id, leases, properties);
     if (!today) throw new Error("Lease property not found. Reload before closing.");
     if (vacancyDate > today) throw new Error("A lease cannot be ended or terminated before its end date");
     if (!currentPortfolioId) throw new Error("Select a portfolio before closing a lease.");
     if (!priorLease.updatedAt) throw new Error("Lease version is missing. Reload before closing it.");
+    if (lease.updatedAt !== priorLease.updatedAt) throw new Error("Lease changed since it was opened. Reload and retry.");
+    const generation = loadGeneration.current;
+    const stillCurrent = () => currentPortfolioId === activePortfolioId.current && generation === loadGeneration.current;
     const saved = await closeLeaseAtomically(
       lease, currentPortfolioId, priorLease.updatedAt, vacancyDate, options.freeUnits !== false,
       options.historyReason ?? null, options.historyNotes ?? null,
     );
+    if (!stillCurrent()) return;
     applyLeaseUpdate(saved.lease);
     const savedTenants = new Map(saved.tenants.map(item => [item.id, item]));
     setTenants(prev => prev.map(item => savedTenants.get(item.id) ?? item));
@@ -909,14 +996,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       if (!currentPortfolioId) throw new Error("No portfolio selected");
       const confirmedReceivables = await loadLeaseReceivables(lease.id, currentPortfolioId);
+      if (!stillCurrent()) return;
       setReceivableItems(prev => [
         ...prev.filter(item => item.leaseId !== lease.id),
         ...confirmedReceivables,
       ]);
     } catch {
-      retryLoad();
+      if (stillCurrent()) retryLoad();
     }
-  }, [leases, properties, currentPortfolioId, applyLeaseUpdate, retryLoad]);
+  }, [leases, properties, currentPortfolioId, applyLeaseUpdate, retryLoad, t]);
   const deleteLease = useCallback(async (id: string) => {
     const old = leases.find(item => item.id === id);
     if (!old) throw new Error("Lease not found");
@@ -938,17 +1026,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [amendments, leases, currentPortfolioId]);
 
   const confirmMoveOut = useCallback(async (lease: Lease) => {
-    const ts = now();
-    const moveOutDate = lease.moveOutActualDate ?? ts;
+    const moveOutDate = lease.moveOutActualDate || businessDateForLease(lease.id, leases, properties);
+    if (!moveOutDate) throw new Error("Lease property not found. Reload before closing.");
     const patched: Lease = {
       ...lease,
       lifecycleStage: "ended" as const,
       moveOutActualDate: moveOutDate,
       endDate: lease.endDate && lease.endDate < moveOutDate ? lease.endDate : moveOutDate,
-      updatedAt: ts,
     };
     await finalizeLeasePersisted(patched, { vacancyDate: moveOutDate });
-  }, [finalizeLeasePersisted]);
+  }, [finalizeLeasePersisted, leases, properties]);
 
   // ===== Lease Unit Assignments =====
   const getLeaseAssignments = useCallback(
@@ -1066,23 +1153,31 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     if (result.ok === false) return { ok: false, reason: result.reason };
     const plan = result.plan;
+    const generation = loadGeneration.current;
+    const stillCurrent = () => activePortfolioId.current === currentPortfolioId && loadGeneration.current === generation;
     try {
       const saved = await activateAmendmentWithSchedule(
         id, plan.lease, plan.changedAssignments, plan.changedAmendments,
-        plan.removedReceivables, plan.freshReceivables, plan.changedTenants,
+        plan.removedReceivables, [...plan.catchUpReceivables, ...plan.freshReceivables], plan.changedTenants,
         currentPortfolioId, plan.originalLeaseUpdatedAt,
       );
-      const persistedAssignments = new Map(saved.assignments.map(item => [item.id, item]));
-      const persistedAmendments = new Map(saved.amendments.map(item => [item.id, item]));
-      const persistedReceivables = new Map(saved.receivables.map(item => [item.id, item]));
-      const persistedTenants = new Map(saved.tenants.map(item => [item.id, item]));
-      setLeaseUnitAssignments(plan.assignments.map(item => persistedAssignments.get(item.id) ?? item));
-      setAmendments(plan.amendments.map(item => persistedAmendments.get(item.id) ?? item));
+      if (!stillCurrent()) return { ok: true };
+      // Other leases can finish activating while this RPC is in flight.
+      function mergeRows<T extends { id: string }>(current: T[], changed: T[], removed: string[] = []) {
+        if (!changed.length && !removed.length) return current;
+        const rows = new Map(current.map(item => [item.id, item]));
+        for (const id of removed) rows.delete(id);
+        for (const row of changed) rows.set(row.id, row);
+        return [...rows.values()];
+      }
+      setLeaseUnitAssignments(prev => mergeRows(prev, saved.assignments));
+      setAmendments(prev => mergeRows(prev, saved.amendments));
       setLeases(prev => prev.map(item => item.id === saved.lease.id ? saved.lease : item));
-      setTenants(plan.tenants.map(item => persistedTenants.get(item.id) ?? item));
-      setReceivableItems(plan.receivables.map(item => persistedReceivables.get(item.id) ?? item));
+      setTenants(prev => mergeRows(prev, saved.tenants));
+      setReceivableItems(prev => mergeRows(prev, saved.receivables, saved.removedReceivableIds));
+      if (saved.receivables.some(row => row.creditedAmount)) retryLoad();
     } catch (error) {
-      retryLoad();
+      if (stillCurrent()) retryLoad();
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
     return { ok: true };
@@ -1099,7 +1194,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (status !== "draft" && status !== "scheduled") {
       throw new Error("Applied amendments can only change status through lease lifecycle transactions.");
     }
+    const generation = loadGeneration.current;
     const saved = await changeAmendmentStatus(existing, currentPortfolioId, status);
+    if (currentPortfolioId !== activePortfolioId.current || loadGeneration.current !== generation) return;
     setAmendments(prev => prev.map(item => item.id === id ? saved : item));
   }, [amendments, currentPortfolioId]);
 
@@ -1127,7 +1224,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Auto-activate scheduled amendments once their effectiveDate is reached.
   useEffect(() => {
-    if (!currentPortfolioId || loadedPortfolioId !== currentPortfolioId || loadError || !canWritePortfolioData(currentPortfolio?.role)) return;
+    if (loading || portfolioLoading || !currentPortfolioId || loadedPortfolioId !== currentPortfolioId || loadError || !canWritePortfolioData(currentPortfolio?.role)) return;
+    const generation = loadGeneration.current;
     const tick = () => {
       const dueAmendments = amendments
         .filter(a => {
@@ -1142,9 +1240,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       for (const nextDue of dueAmendments) {
         if (seenLeases.has(nextDue.leaseId)) continue;
         seenLeases.add(nextDue.leaseId);
-        if (pendingAmendmentActivations.current.has(nextDue.id)) continue;
-        pendingAmendmentActivations.current.add(nextDue.id);
+        const activationKey = `${generation}:${nextDue.id}`;
+        if (pendingAmendmentActivations.current.has(activationKey)) continue;
+        pendingAmendmentActivations.current.add(activationKey);
         void activateAmendment(nextDue.id).then(result => {
+          if (generation !== loadGeneration.current || activePortfolioId.current !== currentPortfolioId) return;
           if (!result.ok) {
             const key = `${nextDue.id}:${result.reason ?? "unknown"}`;
             if (!reportedAmendmentActivationErrors.current.has(key)) {
@@ -1157,19 +1257,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           }
         }).catch(error => {
+          if (generation !== loadGeneration.current || activePortfolioId.current !== currentPortfolioId) return;
           const reason = error instanceof Error ? error.message : String(error);
           const key = `${nextDue.id}:${reason}`;
           if (!reportedAmendmentActivationErrors.current.has(key)) {
             reportedAmendmentActivationErrors.current.add(key);
             toast({ title: t("amendments.scheduledActivationFailed"), description: `${nextDue.title}: ${reason}`, variant: "destructive" });
           }
-        }).finally(() => pendingAmendmentActivations.current.delete(nextDue.id));
+        }).finally(() => pendingAmendmentActivations.current.delete(activationKey));
       }
     };
     tick();
     const id = setInterval(tick, 60_000);
     return () => clearInterval(id);
-  }, [amendments, leases, properties, activateAmendment, currentPortfolioId, currentPortfolio?.role, loadedPortfolioId, loadError, toast, t]);
+  }, [amendments, leases, properties, activateAmendment, currentPortfolioId, currentPortfolio?.role, loadedPortfolioId, loading, portfolioLoading, loadError, toast, t]);
 
   const getLeaseAmendmentsFn = useCallback(
     (leaseId: string) => amendments.filter(a => a.leaseId === leaseId),
@@ -1201,7 +1302,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // ===== Cash Receipts =====
-  const createCashReceiptPersisted = useCallback(async (r: Omit<CashReceipt, "id" | "createdAt" | "updatedAt">, autoAllocateFlag = false) => {
+  type ReceiptAttempt = Partial<import("@/types/receivables").ReceiptSubmission>;
+  const persistReceiptAllocation = useCallback(async (
+    originalReceipt: CashReceipt | null,
+    updatedReceipt: CashReceipt,
+    updatedReceivables: ReceivableItem[],
+    newAllocations: ReceiptAllocation[],
+  ) => {
+    if (!currentPortfolioId) throw new Error("Select a portfolio before recording a payment.");
+    const generation = loadGeneration.current;
+    const updates = updatedReceivables.map(item => {
+      const original = receivableItems.find(row => row.id === item.id);
+      if (!original) throw new Error("Receivable changed. Reload payments before retrying.");
+      return { item, expectedUpdatedAt: original.updatedAt };
+    });
+    const saved = originalReceipt
+      ? await saveReceiptAllocations(updatedReceipt, updates, newAllocations, currentPortfolioId, originalReceipt.updatedAt)
+      : await saveReceiptAllocations(updatedReceipt, updates, newAllocations, currentPortfolioId);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return saved.receipt;
+    setCashReceipts(prev => prev.some(row => row.id === saved.receipt.id)
+      ? prev.map(row => row.id === saved.receipt.id ? saved.receipt : row)
+      : [...prev, saved.receipt]);
+    if (!saved.allocations.length) return saved.receipt;
+    const itemUpdates = new Map(saved.receivables.map(item => [item.id, item]));
+    setReceivableItems(prev => prev.map(item => itemUpdates.get(item.id) ?? item));
+    setAllocations(prev => {
+      const ids = new Set(prev.map(row => row.id));
+      return [...prev, ...saved.allocations.filter(row => !ids.has(row.id))];
+    });
+    return saved.receipt;
+  }, [currentPortfolioId, receivableItems]);
+
+  const persistAutomaticAllocation = useCallback((
+    receipt: CashReceipt, existing: boolean, allocationIdFor?: ReceiptAttempt["allocationIdFor"], targetId?: string,
+  ) => {
+    const ts = now();
+    const result = autoAllocate(receipt, receivableItems, ts, targetId);
+    if (existing && !result.allocations.length) return Promise.resolve(receipt);
+    const rows = result.allocations.map(row => ({
+      ...row, id: allocationIdFor?.(row.receivableItemId) ?? genId("al"), createdAt: ts, updatedAt: ts,
+    }));
+    const targets = new Set(rows.map(row => row.receivableItemId));
+    return persistReceiptAllocation(
+      existing ? receipt : null, result.updatedReceipt,
+      result.updatedReceivables.filter(row => targets.has(row.id)), rows,
+    );
+  }, [receivableItems, persistReceiptAllocation]);
+
+  const createCashReceiptPersisted = useCallback(async (
+    { receiptId, allocationIdFor, ...r }: Omit<CashReceipt, "id" | "createdAt" | "updatedAt"> & ReceiptAttempt,
+    autoAllocateFlag = false,
+  ) => {
     if (!currentPortfolioId) throw new Error("Select a portfolio before recording a receipt.");
     if (!Number.isFinite(r.amountReceived) || r.amountReceived <= 0 || !r.paymentDate) {
       throw new Error("Receipt requires a positive amount and a payment date.");
@@ -1212,61 +1363,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const scopeError = receiptScopeError(r, leases, properties, units);
     if (scopeError) throw new Error(scopeError);
     const ts = now();
-    const newReceipt: CashReceipt = { ...r, id: genId("cr"), createdAt: ts, updatedAt: ts };
+    const newReceipt: CashReceipt = { ...r, id: receiptId ?? genId("cr"), portfolioId: currentPortfolioId, createdAt: ts, updatedAt: ts };
 
-    if (autoAllocateFlag) {
-      const openItems = receivableItems.filter(ri => {
-        if (!isReceivableAllocatable(ri)) return false;
-        return receiptMatchesReceivable(newReceipt, ri);
-      });
-
-      const result = autoAllocate(newReceipt, openItems);
-      const newAllocs = result.allocations.map(a => ({ ...a, id: genId("al"), createdAt: ts, updatedAt: ts }));
-      const allocatedIds = new Set(newAllocs.map(row => row.receivableItemId));
-      const updates = result.updatedReceivables
-        .filter(item => allocatedIds.has(item.id))
-        .map(item => {
-          const original = receivableItems.find(row => row.id === item.id);
-          if (!original) throw new Error("Receivable changed. Reload payments before retrying.");
-          return { item, expectedUpdatedAt: original.updatedAt };
-        });
-      const saved = await saveReceiptAllocations(result.updatedReceipt, updates, newAllocs, currentPortfolioId);
-      setCashReceipts(prev => [...prev, saved.receipt]);
-      const savedItems = new Map(saved.receivables.map(item => [item.id, item]));
-      setReceivableItems(prev => prev.map(item => savedItems.get(item.id) ?? item));
-      setAllocations(prev => [...prev, ...saved.allocations]);
-      return saved.receipt;
-    }
-
-    const saved = await saveReceiptAllocations(newReceipt, [], [], currentPortfolioId);
-    setCashReceipts(prev => [...prev, saved.receipt]);
-    return saved.receipt;
-  }, [receivableItems, currentPortfolioId, leases, properties, units]);
-
-  const persistReceiptAllocation = useCallback(async (
-    originalReceipt: CashReceipt | null,
-    updatedReceipt: CashReceipt,
-    updatedReceivables: ReceivableItem[],
-    newAllocations: ReceiptAllocation[],
-  ) => {
-    if (!currentPortfolioId) throw new Error("Select a portfolio before recording a payment.");
-    const updates = updatedReceivables.map(item => {
-      const original = receivableItems.find(row => row.id === item.id);
-      if (!original) throw new Error("Receivable changed. Reload payments before retrying.");
-      return { item, expectedUpdatedAt: original.updatedAt };
-    });
-    const saved = await saveReceiptAllocations(
-      updatedReceipt, updates, newAllocations, currentPortfolioId, originalReceipt?.updatedAt,
-    );
-    setCashReceipts(prev => originalReceipt
-      ? prev.map(row => row.id === saved.receipt.id ? saved.receipt : row)
-      : [...prev, saved.receipt]);
-    const itemUpdates = new Map(saved.receivables.map(item => [item.id, item]));
-    setReceivableItems(prev => prev.map(item => itemUpdates.get(item.id) ?? item));
-    setAllocations(prev => [...prev, ...saved.allocations]);
-  }, [currentPortfolioId, receivableItems]);
+    return autoAllocateFlag
+      ? persistAutomaticAllocation(newReceipt, false, allocationIdFor)
+      : persistReceiptAllocation(null, newReceipt, [], []);
+  }, [currentPortfolioId, leases, properties, units, persistAutomaticAllocation, persistReceiptAllocation]);
 
   // ===== Manual Allocation =====
+  const identifyCashReceipt = useCallback((receipt: CashReceipt, tenantId: string, lease?: Lease) =>
+    persistReceiptAllocation(receipt, {
+      ...receipt, tenantId, leaseId: lease?.id ?? null, propertyId: lease?.propertyId ?? receipt.propertyId,
+    }, [], []), [persistReceiptAllocation]);
+
   const allocateCashReceipt = useCallback(async (receiptId: string, manualAllocations: { receivableItemId: string; amount: number; notes?: string }[]) => {
     const ts = now();
     const receipt = cashReceipts.find(r => r.id === receiptId);
@@ -1338,27 +1447,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!receipt) throw new Error("Receipt no longer exists. Refresh payments before allocating it.");
     if (!isReceiptAllocatable(receipt)) throw new Error("This receipt is not available for allocation. Refresh payments before retrying.");
 
-    const openItems = receivableItems.filter(ri => {
-      if (!isReceivableAllocatable(ri)) return false;
-      return receiptMatchesReceivable(receipt, ri);
-    });
-
-    const ts = now();
-    const result = autoAllocate(receipt, openItems);
-
-    const newAllocs = result.allocations.map(a => ({ ...a, id: genId("al"), createdAt: ts, updatedAt: ts }));
-    if (newAllocs.length === 0) return;
-    const allocatedIds = new Set(newAllocs.map(allocation => allocation.receivableItemId));
-    await persistReceiptAllocation(
-      receipt,
-      result.updatedReceipt,
-      result.updatedReceivables.filter(item => allocatedIds.has(item.id)),
-      newAllocs,
-    );
-  }, [cashReceipts, receivableItems, persistReceiptAllocation]);
+    await persistAutomaticAllocation(receipt, true);
+  }, [cashReceipts, persistAutomaticAllocation]);
 
   // ===== Quick-pay a single receivable (targeted allocation + surplus auto) =====
-  const quickPayReceivable = useCallback(async (params: {
+  const quickPayReceivable = useCallback(async (params: ReceiptAttempt & {
     receivableItemId: string;
     amountReceived: number;
     paymentDate: string;
@@ -1385,7 +1478,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unitId = ri.unitId ?? lease?.unitId ?? null;
 
     const receipt: CashReceipt = {
-      id: genId("cr"),
+      id: params.receiptId ?? genId("cr"),
       tenantId: tenantId ?? null,
       leaseId: leaseId ?? null,
       propertyId,
@@ -1413,80 +1506,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const scopeError = receiptScopeError(receipt, leases, properties, units);
     if (scopeError) throw new Error(scopeError);
 
-    // 1) Targeted allocation to the clicked receivable first.
-    const targetedCents = Math.min(amountCents, Math.round(ri.outstandingAmount * 100));
-    const riUpdates = new Map<string, ReceivableItem>();
-    const newAllocations: ReceiptAllocation[] = [];
-    let remainingCents = amountCents;
-
-    if (targetedCents > 0) {
-      const updatedRi: ReceivableItem = {
-        ...ri,
-        allocatedAmount: (Math.round(ri.allocatedAmount * 100) + targetedCents) / 100,
-        outstandingAmount: (Math.round(ri.outstandingAmount * 100) - targetedCents) / 100,
-        updatedAt: ts,
-      };
-      updatedRi.status = computeReceivableStatus(updatedRi);
-      riUpdates.set(ri.id, updatedRi);
-      newAllocations.push({
-        id: genId("al"),
-        cashReceiptId: receipt.id,
-        receivableItemId: ri.id,
-        allocatedAmount: targetedCents / 100,
-        allocationType: "manual",
-        allocationDate: ts,
-        notes: "",
-        createdAt: ts,
-        updatedAt: ts,
-      });
-      remainingCents -= targetedCents;
-    }
-
-    // 2) Surplus → auto-allocate to other open items on same lease, else same tenant, by priority.
-    if (remainingCents > 0 && (receipt.leaseId || receipt.tenantId)) {
-      const otherOpen = receivableItems
-        .filter(o => {
-          if (o.id === ri.id) return false;
-          if (!isReceivableAllocatable(o)) return false;
-          return receiptMatchesReceivable(receipt, o);
-        })
-        .sort((a, b) => (a.priority - b.priority) || a.dueDate.localeCompare(b.dueDate));
-
-      for (const o of otherOpen) {
-        if (remainingCents <= 0) break;
-        const allocatedCents = Math.min(remainingCents, Math.round(o.outstandingAmount * 100));
-        if (allocatedCents <= 0) continue;
-        const updated: ReceivableItem = {
-          ...o,
-          allocatedAmount: (Math.round(o.allocatedAmount * 100) + allocatedCents) / 100,
-          outstandingAmount: (Math.round(o.outstandingAmount * 100) - allocatedCents) / 100,
-          updatedAt: ts,
-        };
-        updated.status = computeReceivableStatus(updated);
-        riUpdates.set(o.id, updated);
-        newAllocations.push({
-          id: genId("al"),
-          cashReceiptId: receipt.id,
-          receivableItemId: o.id,
-          allocatedAmount: allocatedCents / 100,
-          allocationType: "automatic",
-          allocationDate: ts,
-          notes: "",
-          createdAt: ts,
-          updatedAt: ts,
-        });
-        remainingCents -= allocatedCents;
-      }
-    }
-
-    const finalReceipt: CashReceipt = {
-      ...receipt,
-      unmatchedAmount: remainingCents / 100,
-    };
-    finalReceipt.status = computeReceiptStatus(finalReceipt);
-
-    await persistReceiptAllocation(null, finalReceipt, [...riUpdates.values()], newAllocations);
-  }, [receivableItems, leases, properties, units, persistReceiptAllocation]);
+    await persistAutomaticAllocation(receipt, false, params.allocationIdFor, ri.id);
+  }, [receivableItems, leases, properties, units, persistAutomaticAllocation]);
 
   // ===== Maintenance =====
   const addTicketPersisted = useCallback(async (t: Omit<MaintenanceTicket, "id">) => {
@@ -1773,25 +1794,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const lease = leases.find(l => l.id === leaseId);
       if (!lease) return null;
       return engineComputeReconciliation(lease, window, receivableItems, costAllocationResults, costEntries, {
-        assignments: leaseUnitAssignments, units,
+        assignments: leaseUnitAssignments, units, currencyCode: properties.find(p => p.id === lease.propertyId)?.currencyCode,
+        amendments, amendmentChanges, history: chargesReconciliations,
       });
     },
-    [leases, receivableItems, costAllocationResults, costEntries, leaseUnitAssignments, units],
+    [leases, receivableItems, costAllocationResults, costEntries, leaseUnitAssignments, units, properties,
+      amendments, amendmentChanges, chargesReconciliations],
   );
 
   const applyChargesReconciliation = useCallback(
-    async ({ leaseId, window, resolution, notes }: {
+    async ({ leaseId, window, preview, resolution, notes }: {
       leaseId: string;
       window: ReconciliationWindow;
+      preview?: ReconciliationBreakdown;
       resolution: ReconciliationResolution;
       notes?: string;
     }): Promise<ChargesReconciliation | null> => {
       const lease = leases.find(l => l.id === leaseId);
-      if (!lease) return null;
+      if (!lease) throw new Error("Reconciliation is no longer available.");
       if (!currentPortfolioId) throw new Error("No portfolio selected");
-      const breakdown = engineComputeReconciliation(lease, window, receivableItems, costAllocationResults, costEntries, {
-        assignments: leaseUnitAssignments, units,
-      });
+      // Send the amounts and source versions together, from the same render.
+      const breakdown = preview ?? previewChargesReconciliation(leaseId, window);
+      if (!breakdown || breakdown.window.start !== window.start || breakdown.window.end !== window.end
+        || !(leaseId in breakdown.sourceVersions.lease)) throw new Error("Reconciliation is no longer available.");
+      if (breakdown.debtorConflict) throw new Error("Cannot settle charges for a different or unknown billing tenant.");
       const ts = now();
       const property = properties.find(p => p.id === lease.propertyId);
       const currencyCode = property?.currencyCode ?? "EUR";
@@ -1799,11 +1825,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       // Build the resulting receivable (if any).
       // Convention: receivable.expectedAmount > 0 means tenant owes more (debit).
       //             expectedAmount < 0 means refund / credit to tenant.
-      //             For carry-forward we still emit a negative receivable so it
-      //             auto-allocates against the next open charges items.
+      //             Only a carry-forward can fund a non-cash offset in SQL.
       let receivable: ReceivableItem | null = null;
       const delta = breakdown.delta;
-      if (resolution !== "none" && Math.abs(delta) >= 0.01) {
+      if (resolution === "owe" ? delta >= 0 : resolution !== "none" && delta <= 0) {
+        throw new Error("Resolution does not match the reconciliation balance.");
+      }
+      if (resolution !== "none") {
         const owe = resolution === "owe";
         // owe → tenant owes |delta| → positive receivable
         // refund / carry-forward → surplus of |delta| → negative receivable
@@ -1816,7 +1844,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const ri: ReceivableItem = {
           id: genId("ri"),
           leaseId: lease.id,
-          tenantId: lease.primaryTenantId,
+          tenantId: lease.billingTenantId ?? lease.primaryTenantId,
           propertyId: lease.propertyId,
           unitId: lease.unitId,
           itemType: "charges-adjustment",
@@ -1826,6 +1854,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           currencyCode,
           expectedAmount: amount,
           allocatedAmount: 0,
+          creditedAmount: 0,
           outstandingAmount: amount,
           status: "open",
           priority: 25,
@@ -1834,9 +1863,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           createdAt: ts,
           updatedAt: ts,
         };
-        // For carry-forward / refund the outstanding is negative — flag it
-        // straight as "open" credit; the operator can manually allocate later.
-        ri.status = amount === 0 ? "paid" : "open";
         receivable = ri;
       }
 
@@ -1846,6 +1872,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         portfolioId: currentPortfolioId ?? undefined,
         periodStart: window.start,
         periodEnd: window.end,
+        provisionsBilled: breakdown.provisionsBilled,
         provisionsCollected: breakdown.provisionsCollected,
         actualRecoverable: breakdown.actualRecoverable,
         delta,
@@ -1855,13 +1882,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createdAt: ts,
         updatedAt: ts,
       };
-      const saved = await createChargesReconciliation(reconciliation, receivable, currentPortfolioId);
+      const generation = loadGeneration.current;
+      const saved = await createChargesReconciliation(
+        { ...reconciliation, sourceVersions: breakdown.sourceVersions }, receivable, currentPortfolioId,
+      );
+      if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return saved.reconciliation;
       const savedReceivable = saved.receivable;
-      if (savedReceivable) setReceivableItems(prev => [...prev, savedReceivable]);
+      if (savedReceivable) {
+        const updated = new Map(saved.creditedItems?.map(item => [item.id, item]));
+        setReceivableItems(prev => [...prev.map(item => updated.get(item.id) ?? item), savedReceivable]);
+      }
       setChargesReconciliations(prev => [...prev, saved.reconciliation]);
       return saved.reconciliation;
     },
-    [leases, receivableItems, costAllocationResults, costEntries, leaseUnitAssignments, units, properties, currentPortfolioId],
+    [leases, previewChargesReconciliation, properties, currentPortfolioId],
   );
 
   const deleteChargesReconciliation = useCallback(async (id: string) => {
@@ -1871,11 +1905,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const linkedReceivable = receivableItems.find(r => r.id === reconciliation.receivableItemId);
     if (reconciliation.receivableItemId && (
       allocationsState.some(a => a.receivableItemId === reconciliation.receivableItemId) ||
-      (linkedReceivable?.allocatedAmount ?? 0) !== 0 || linkedReceivable?.status === "paid"
+      (linkedReceivable?.allocatedAmount ?? 0) !== 0 || (linkedReceivable?.creditedAmount ?? 0) !== 0 || linkedReceivable?.status === "paid"
     )) {
       throw new Error("reconciliation.deleteAllocated");
     }
+    const generation = loadGeneration.current;
     await deleteChargesReconciliationPersisted(reconciliation, currentPortfolioId);
+    if (currentPortfolioId !== activePortfolioId.current || generation !== loadGeneration.current) return;
     if (reconciliation.receivableItemId) {
       setReceivableItems(prev => prev.filter(r => r.id !== reconciliation.receivableItemId));
     }
@@ -1921,13 +1957,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const sAmendments = amendments.filter(a => leaseIds.has(a.leaseId));
     const amendmentIds = new Set(sAmendments.map(a => a.id));
     const sAmendmentChanges = amendmentChanges.filter(c => amendmentIds.has(c.amendmentId));
-    const sReceivableItems = receivableItems.filter(ri => leaseIds.has(ri.leaseId) || tenantIds.has(ri.tenantId));
+    // Imported or historic debt may have no remaining lease or debtor link.
+    // The stored portfolio is authoritative; use links only for unsaved rows.
+    const sReceivableItems = receivableItems.filter(ri => ri.portfolioId != null
+      ? ri.portfolioId === pid
+      : leaseIds.has(ri.leaseId) || tenantIds.has(ri.tenantId) || propIds.has(ri.propertyId));
     const receivableIds = new Set(sReceivableItems.map(ri => ri.id));
-    const sCashReceipts = cashReceipts.filter(cr =>
-      (cr.leaseId && leaseIds.has(cr.leaseId)) ||
-      (cr.tenantId && tenantIds.has(cr.tenantId)) ||
-      (cr.propertyId && propIds.has(cr.propertyId)),
-    );
+    const sCashReceipts = cashReceipts.filter(cr => {
+      if (cr.portfolioId != null && cr.portfolioId !== pid) return false;
+      if (!cr.leaseId && !cr.tenantId && !cr.propertyId && !cr.unitId) return cr.portfolioId === pid;
+      return (cr.leaseId && leaseIds.has(cr.leaseId)) ||
+        (cr.tenantId && tenantIds.has(cr.tenantId)) ||
+        (cr.propertyId && propIds.has(cr.propertyId));
+    });
     const receiptIds = new Set(sCashReceipts.map(cr => cr.id));
     const sAllocations = allocationsState.filter(a =>
       receiptIds.has(a.cashReceiptId) || receivableIds.has(a.receivableItemId),
@@ -1971,6 +2013,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     loading,
     loadError,
     retryLoad,
+    refreshLease,
     properties: scoped.properties,
     propertyOwners: scoped.propertyOwners,
     propertyOwnerLinks: scoped.propertyOwnerLinks,
@@ -1995,7 +2038,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     addPropertyPersisted, updatePropertyPersisted, savePropertyWithOwnersPersisted, deleteProperty,
     createPropertyOwnerPersisted, setPropertyOwners, getOwnersForProperty,
     addUnitPersisted, addUnitsPersisted, updateUnitPersisted, deleteUnitPersisted,
-    addTenantPersisted, updateTenantPersisted, deleteTenantPersisted,
+    addTenantPersisted, updateTenantPersisted, refreshTenant, deleteTenantPersisted,
     addLease, updateLeasePersisted, updateLeaseWithAssignmentsPersisted, finalizeLeasePersisted, deleteLease, confirmMoveOut,
     getLeaseAssignments,
     getActiveLeaseAssignmentForUnit,
@@ -2008,7 +2051,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     getLeaseAmendments: getLeaseAmendmentsFn,
     getAmendmentChanges: getAmendmentChangesFn,
     addGuarantee, updateGuarantee,
-    createCashReceiptPersisted, allocateCashReceipt, autoAllocateCashReceipt,
+    createCashReceiptPersisted, identifyCashReceipt, allocateCashReceipt, autoAllocateCashReceipt,
     quickPayReceivable,
     addTicketPersisted, updateTicket, deleteTicket,
     addVendorPersisted, updateVendor, deleteVendor,
@@ -2030,12 +2073,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     getChargesReconciliationsByLease, previewChargesReconciliation, applyChargesReconciliation, deleteChargesReconciliation,
   }), [
     loading,
-    loadError, retryLoad,
+    loadError, retryLoad, refreshLease,
     scoped,
     addPropertyPersisted, updatePropertyPersisted, savePropertyWithOwnersPersisted, deleteProperty,
     createPropertyOwnerPersisted, setPropertyOwners, getOwnersForProperty,
     addUnitPersisted, addUnitsPersisted, updateUnitPersisted, deleteUnitPersisted,
-    addTenantPersisted, updateTenantPersisted, deleteTenantPersisted,
+    addTenantPersisted, updateTenantPersisted, refreshTenant, deleteTenantPersisted,
     addLease, updateLeasePersisted, updateLeaseWithAssignmentsPersisted, finalizeLeasePersisted, deleteLease, confirmMoveOut,
     getLeaseAssignments, getActiveLeaseAssignmentForUnit,
     getLeaseAssignedUnitsFn, getPrimaryLeaseUnitFn, getAncillaryLeaseUnitsFn, isUnitAssignedToActiveLeaseFn,
@@ -2043,7 +2086,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     activateAmendment, scheduleAmendment, revertAmendmentToDraft,
     getLeaseAmendmentsFn, getAmendmentChangesFn,
     addGuarantee, updateGuarantee,
-    createCashReceiptPersisted, allocateCashReceipt, autoAllocateCashReceipt,
+    createCashReceiptPersisted, identifyCashReceipt, allocateCashReceipt, autoAllocateCashReceipt,
     quickPayReceivable,
     addTicketPersisted, updateTicket, deleteTicket,
     addVendorPersisted, updateVendor, deleteVendor,

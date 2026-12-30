@@ -1,7 +1,9 @@
+import { useUiText } from "@/i18n/UiText";
 import { useToast } from "@/hooks/use-toast";
 import { Toast, ToastClose, ToastDescription, ToastProvider, ToastTitle, ToastViewport } from "@/components/ui/toast";
 
 export function Toaster() {
+  const t = useUiText();
   const { toasts } = useToast();
 
   return (
@@ -9,12 +11,12 @@ export function Toaster() {
       {toasts.map(function ({ id, title, description, action, ...props }) {
         return (
           <Toast key={id} {...props}>
-            <div className="grid gap-1">
+            <div className="grid min-w-0 gap-1 [overflow-wrap:anywhere]">
               {title && <ToastTitle>{title}</ToastTitle>}
               {description && <ToastDescription>{description}</ToastDescription>}
             </div>
             {action}
-            <ToastClose />
+            <ToastClose aria-label={t("action.close")} />
           </Toast>
         );
       })}

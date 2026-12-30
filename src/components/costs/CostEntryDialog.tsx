@@ -1,3 +1,4 @@
+import { formatCurrency, formatPercent } from "@/lib/formatters";
 import { useEffect, useMemo, useState } from "react";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
@@ -18,7 +19,9 @@ import {
 import type { TranslationKey } from "@/i18n/translations";
 import { validateDateOrder } from "@/lib/dateValidation";
 import { positiveNumber } from "@/lib/validation";
-import { getManagedOwnershipShare } from "@/lib/propertyOwnership";
+import { costOwnershipKey, getEffectivePropertyCostAmount, getManagedOwnershipShare, savedCostBasis } from "@/lib/propertyOwnership";
+import { computeAllocations } from "@/lib/costAllocation";
+import { recurringMonths } from "@/lib/costRecognition";
 import { validRecoverablePercentage } from "@/lib/costRecovery";
 
 type FormData = Omit<CostEntry, "id" | "createdAt" | "updatedAt">;
@@ -62,23 +65,26 @@ export function CostEntryDialog({
   prefillPropertyId, prefillUnitId, lockPropertyAndUnit = false,
 }: CostEntryDialogProps) {
   const {
-    costCategories, properties, units, allocationRules,
+    costCategories, properties, units, allocationRules, allocationRuleUnitShares, costAllocationResults,
+    leases, leaseUnitAssignments,
     addCostEntryPersisted, updateCostEntry, getCostCategoryById,
   } = useAppData();
-  const { t } = useSettings();
+  const { t,locale } = useSettings();
   const { toast } = useToast();
 
   const natureLabel = (n: CostNature) => t(`costs.nature.${n}` as TranslationKey);
   const recoveryLabel = (r: RecoveryType) => t(`costs.recovery.${r}` as TranslationKey);
   const frequencyLabel = (f: CostFrequency) => t(`costs.frequency.${f}` as TranslationKey);
   const statusLabel = (s: CostEntryStatus) => t(`costs.entryStatus.${s}` as TranslationKey);
-  const recognitionLabel = (m: CostRecognitionMode) => COST_RECOGNITION_MODE_LABELS[m];
+  const recognitionLabel = (m: CostRecognitionMode) => t(`costRecognition.${m}` as TranslationKey);
 
   const [form, setForm] = useState<FormData>(() => buildEmpty(prefillPropertyId, prefillUnitId));
   const [errors, setErrors] = useState<Partial<Record<CostEntryErrorKey, string>>>({});
+  const [confirmed, setConfirmed] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setConfirmed(null);
     if (editing) {
       const { id, createdAt, updatedAt, ...rest } = editing;
       setForm({
@@ -112,10 +118,33 @@ export function CostEntryDialog({
   );
   const ownershipPreview = useMemo(() => {
     if (!selectedProperty) return null;
-    return getManagedOwnershipShare(selectedProperty, units, selectedProperty.id);
-  }, [selectedProperty, units]);
+    const basis = savedCostBasis(form);
+    if (basis) return basis.partial && basis.base && basis.ownedShares != null
+      ? { ...basis, ratio: basis.ownedShares / basis.base } : null;
+    if (!selectedProperty.isPartiallyOwned) return null;
+    const rule = propertyRules.find(r => r.id === form.allocationRuleId);
+    return getManagedOwnershipShare(selectedProperty, units, selectedProperty.id, costOwnershipKey(rule));
+  }, [selectedProperty, units, propertyRules, form]);
   const amountValid = positiveNumber(form.amount);
+  const review = useMemo(() => {
+    if (!editing || editing.unitId || editing.ownerBasis !== null || editing.status === "draft"
+      || editing.recoveryType === "informational" || !selectedProperty || !amountValid) return null;
+    const next = { ...editing, ...form };
+    const rule = propertyRules.find(r => r.id === next.allocationRuleId);
+    const old = costAllocationResults.filter(row => row.costEntryId === editing.id);
+    const proposed = rule ? computeAllocations(next, rule, units, allocationRuleUnitShares, selectedProperty,
+      { leases, assignments: leaseUnitAssignments }) : [];
+    const owner = getEffectivePropertyCostAmount(next, selectedProperty, units, rule);
+    const lines = [...new Set([...old, ...proposed].map(row => row.unitId))].map(id => ({
+      id, label: units.find(u => u.id === id)?.unitCode ?? id,
+      before: old.find(row => row.unitId === id)?.allocatedAmount ?? 0,
+      after: proposed.find(row => row.unitId === id)?.allocatedAmount ?? 0,
+    }));
+    return { owner, lines, key: JSON.stringify([editing.id, editing.updatedAt, form, owner, lines]) };
+  }, [editing, form, selectedProperty, amountValid, propertyRules, costAllocationResults, units,
+    allocationRuleUnitShares, leases, leaseUnitAssignments]);
   const handleSave = async () => {
+    if (review && review.key !== confirmed) return;
     const nextErrors: Partial<Record<CostEntryErrorKey, string>> = {};
     if (!form.categoryId) nextErrors.categoryId = t("common.mandatoryField");
     if (!form.propertyId) nextErrors.propertyId = t("common.mandatoryField");
@@ -138,7 +167,7 @@ export function CostEntryDialog({
     }
     const dateErrors = validateDateOrder([
       { earlier: form.startDate, later: form.endDate, message: t("validation.dates.endBeforeStart") },
-      { earlier: form.amortizationStartDate, later: form.amortizationEndDate, message: "Amortization end date cannot be before amortization start date." },
+      { earlier: form.amortizationStartDate, later: form.amortizationEndDate, message: t("costRecognition.invalidDates") },
     ]);
     if (dateErrors.length > 0) {
       toast({ title: t("validation.dates.title"), description: dateErrors.join(" "), variant: "destructive" });
@@ -147,6 +176,7 @@ export function CostEntryDialog({
     const category = getCostCategoryById(form.categoryId);
     const entry = {
       ...form,
+      ...(review ? { confirmReallocation: true } : {}),
       isTax: category?.nature === "tax",
       recoverablePercentage: form.recoveryType === "partially-recoverable"
         ? form.recoverablePercentage
@@ -163,7 +193,11 @@ export function CostEntryDialog({
         toast({ title: t("common.added"), description: form.label });
       }
     } catch (err) {
-      toast({ title: t("common.validationError"), description: err instanceof Error ? err.message : "Cost entry could not be saved.", variant: "destructive" });
+      const message = err && typeof err === "object" && "message" in err ? String(err.message) : "";
+      const description = message === "unverifiedCostSplit" ? t("costs.unverifiedSplit")
+        : message.startsWith("Reverse the cost payment") ? t("costs.paidInvoiceLocked")
+        : err instanceof Error ? err.message : "Cost entry could not be saved.";
+      toast({ title: t("common.validationError"), description, variant: "destructive" });
       return;
     }
     onOpenChange(false);
@@ -215,8 +249,7 @@ export function CostEntryDialog({
               </SelectContent>
             </Select>
           </FormField>
-          <div className="space-y-2">
-            <Label>{t("table.unit")} ({t("common.optional")})</Label>
+          <FormField label={<>{t("table.unit")} ({t("common.optional")})</>}>
             <Select
               value={form.unitId ?? "__none__"}
               onValueChange={v => setForm({ ...form, unitId: v === "__none__" ? null : v, allocationRuleId: v === "__none__" ? form.allocationRuleId : null })}
@@ -230,17 +263,16 @@ export function CostEntryDialog({
                 ))}
               </SelectContent>
             </Select>
-          </div>
+          </FormField>
           <FormField label={t("costs.label")} required error={errors.label}>
             <Input value={form.label} aria-invalid={!!errors.label} onChange={e => setForm({ ...form, label: e.target.value })} />
+            {/(emprunt|crédit|hypoth[eè]que|prêt|intérêts|mortgage|\bloan\b|\binterest\b|remboursement bancaire)/i.test([form.label, getCostCategoryById(form.categoryId)?.name].join(" ")) && <p role="status" className="text-sm text-warning">{locale==="fr"?"Si cet emprunt est déjà suivi dans Emprunts, ne comptabilisez pas ses échéances une seconde fois ici.":"If this loan is already tracked in Loans, do not count its payments again here."}</p>}
           </FormField>
-          <div className="space-y-2">
-            <Label>{t("common.description")}</Label>
+          <FormField label={t("common.description")}>
             <Textarea value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} rows={2} />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2">
-              <Label>{t("costs.frequency")}</Label>
+          </FormField>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <FormField label={t("costs.frequency")}>
               <Select value={form.frequency} onValueChange={v => setForm({ ...form, frequency: v as CostFrequency })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -249,13 +281,13 @@ export function CostEntryDialog({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <FormField label={t("costs.amount")} required error={errors.amount}>
+            </FormField>
+            <FormField label={recurringMonths(form) ? (locale === "fr" ? "Montant par échéance" : "Amount per occurrence") : t("costs.amount")} required error={errors.amount}>
               <Input type="number" min={0} step={0.01} value={form.amount || ""} onChange={e => setForm({ ...form, amount: parseFloat(e.target.value) || 0 })} aria-invalid={!!errors.amount} />
             </FormField>
           </div>
           <div className="space-y-2">
-            <Label>Recognition</Label>
+            <Label>{t("costRecognition.label")}</Label>
             <Select value={form.recognitionMode ?? "immediate"} onValueChange={v => setForm({ ...form, recognitionMode: v as CostRecognitionMode })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -264,29 +296,29 @@ export function CostEntryDialog({
                 ))}
               </SelectContent>
             </Select>
-            <p className="text-xs text-muted-foreground">The full invoice amount is recorded, but the cost is spread over the selected period when calculating profitability.</p>
+            {form.recognitionMode === "amortized" && (
+              <p className="text-xs text-muted-foreground">{t("costRecognition.description")}</p>
+            )}
           </div>
           {(form.recognitionMode ?? "immediate") === "amortized" && (
-            <div className="grid grid-cols-2 gap-3">
-              <FormField label="Amortization start" required error={errors.amortizationStartDate}>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <FormField label={t("costRecognition.start")} required error={errors.amortizationStartDate}>
                 <DateInput value={form.amortizationStartDate ?? ""} aria-invalid={!!errors.amortizationStartDate} onChange={value => setForm({ ...form, amortizationStartDate: value || null })} />
               </FormField>
-              <FormField label="Amortization end" required error={errors.amortizationEndDate}>
+              <FormField label={t("costRecognition.end")} required error={errors.amortizationEndDate}>
                 <DateInput value={form.amortizationEndDate ?? ""} aria-invalid={!!errors.amortizationEndDate} onChange={value => setForm({ ...form, amortizationEndDate: value || null })} />
               </FormField>
             </div>
           )}
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <FormField label={t("costs.startDate")} required error={errors.startDate}>
               <DateInput value={form.startDate} aria-invalid={!!errors.startDate} onChange={value => setForm({ ...form, startDate: value })} />
             </FormField>
-            <div className="space-y-2">
-              <Label>{t("costs.endDate")}</Label>
+            <FormField label={t("costs.endDate")}>
               <DateInput value={form.endDate ?? ""} onChange={value => setForm({ ...form, endDate: value || null })} />
-            </div>
+            </FormField>
           </div>
-          <div className="space-y-2">
-            <Label>{t("costs.recoveryType")}</Label>
+          <FormField label={t("costs.recoveryType")}>
             <Select value={form.recoveryType} onValueChange={v => setForm({ ...form, recoveryType: v as RecoveryType, recoverablePercentage: v === "partially-recoverable" ? form.recoverablePercentage : null })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -295,7 +327,7 @@ export function CostEntryDialog({
                 ))}
               </SelectContent>
             </Select>
-          </div>
+          </FormField>
           {form.recoveryType === "partially-recoverable" && (
             <FormField label={t("costs.recoverablePercentage")} required error={errors.recoverablePercentage}>
               <Input
@@ -310,8 +342,7 @@ export function CostEntryDialog({
             </FormField>
           )}
           {!form.unitId && form.propertyId && (
-            <div className="space-y-2">
-              <Label>{t("costs.allocationRule")}</Label>
+            <FormField label={t("costs.allocationRule")}>
               <Select value={form.allocationRuleId ?? "__none__"} onValueChange={v => setForm({ ...form, allocationRuleId: v === "__none__" ? null : v })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -321,28 +352,25 @@ export function CostEntryDialog({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
           )}
-          {!form.unitId && selectedProperty?.isPartiallyOwned && ownershipPreview && (
+          {!form.unitId && ownershipPreview && (
             <div className="rounded-md border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
               {t("costs.partialOwnershipInvoiceNote")
                 .replace("{shares}", String(ownershipPreview.ownedShares))
                 .replace("{base}", String(ownershipPreview.base))
-                .replace("{percent}", (ownershipPreview.ratio * 100).toFixed(2))}
+                .replace("{percent}", formatPercent(ownershipPreview.ratio, locale, 2))}
             </div>
           )}
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-2">
-              <Label>{t("costs.vendorName")}</Label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <FormField label={t("costs.vendorName")}>
               <Input value={form.vendorName} onChange={e => setForm({ ...form, vendorName: e.target.value })} />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("costs.invoiceReference")}</Label>
+            </FormField>
+            <FormField label={t("costs.invoiceReference")}>
               <Input value={form.invoiceReference} onChange={e => setForm({ ...form, invoiceReference: e.target.value })} />
-            </div>
+            </FormField>
           </div>
-          <div className="space-y-2">
-            <Label>{t("filter.status")}</Label>
+          <FormField label={t("filter.status")}>
             <Select value={form.status} onValueChange={v => setForm({ ...form, status: v as CostEntryStatus })}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -351,15 +379,27 @@ export function CostEntryDialog({
                 ))}
               </SelectContent>
             </Select>
-          </div>
-          <div className="space-y-2">
-            <Label>{t("common.notes")}</Label>
+          </FormField>
+          <FormField label={t("common.notes")}>
             <Textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} />
-          </div>
+          </FormField>
+          {review && <section className="space-y-2 border-t pt-3 text-sm">
+            <p>{t("properties.ownedShare")}: {formatCurrency(review.owner, form.currencyCode, selectedProperty?.locale)}</p>
+            {review.lines.map(line => <div key={line.id} className="flex flex-wrap justify-between gap-x-2 tabular-nums">
+              <span>{line.label}</span>
+              <span>{formatCurrency(line.before, editing!.currencyCode, selectedProperty?.locale)}{" → "}
+                {formatCurrency(line.after, form.currencyCode, selectedProperty?.locale)}</span>
+            </div>)}
+            <label className="flex items-start gap-2">
+              <input type="checkbox" checked={confirmed === review.key}
+                onChange={e => setConfirmed(e.target.checked ? review.key : null)} />
+              {t("costs.confirmReallocation")}
+            </label>
+          </section>}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>
-          <Button onClick={handleSave}>{editing ? t("action.saveChanges") : t("action.create")}</Button>
+          <Button disabled={!!review && review.key !== confirmed} onClick={handleSave}>{editing ? t("action.saveChanges") : t("action.create")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

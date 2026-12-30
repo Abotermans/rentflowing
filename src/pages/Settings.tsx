@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Settings as SettingsIcon, Globe, CalendarClock, LayoutGrid, LogIn, FileText, Plus, Trash2 } from "lucide-react";
+import { Globe, CalendarClock, LayoutGrid, LogIn, FileText, Plus, Trash2 } from "lucide-react";
 import { getTranslation, LOCALE_LABELS, type Locale } from "@/i18n/translations";
 import { useToast } from "@/hooks/use-toast";
 import { OPTIONAL_MODULES } from "@/config/modules";
@@ -274,19 +274,18 @@ export default function Settings() {
 
   return (
     <div className="page-shell">
-      <div className="flex items-center gap-3">
-        <SettingsIcon className="h-6 w-6 text-muted-foreground" />
-        <div>
-          <h1 className="page-title">{t("settings.title")}</h1>
-        </div>
-      </div>
-
-      <Separator />
+      <h1 className="page-title">{t("settings.title")}</h1>
+      <nav aria-label={t("settings.title")} className="flex flex-wrap gap-1 border-b pb-3">
+        {(["general", "documents", "receivables", "navigation", "leases"] as const).map(section => (
+          <a key={section} className="rounded-md px-3 py-2 text-sm font-medium hover:bg-accent hover:text-accent-foreground"
+            href={"#settings-" + section}>{t(`settings.${section}`)}</a>
+        ))}
+      </nav>
 
       <div className="w-full space-y-6">
         {/* General Section */}
         <div>
-          <h2 className="text-lg font-semibold text-foreground mb-4">{t("settings.general")}</h2>
+          <h2 id="settings-general" className="mb-3 scroll-mt-20 text-lg font-semibold">{t("settings.general")}</h2>
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">
@@ -297,7 +296,7 @@ export default function Settings() {
             </CardHeader>
             <CardContent>
               <Select value={locale} onValueChange={handleLocaleChange}>
-                <SelectTrigger className="w-48">
+                <SelectTrigger aria-label={t("settings.language")}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -314,7 +313,7 @@ export default function Settings() {
 
         {/* Documents Section */}
         <div>
-          <h2 className="text-lg font-semibold text-foreground mb-4">{t("settings.documents")}</h2>
+          <h2 id="settings-documents" className="mb-3 scroll-mt-20 text-lg font-semibold">{t("settings.documents")}</h2>
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">
@@ -325,7 +324,7 @@ export default function Settings() {
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="overflow-x-auto rounded-md border">
-                <Table className="min-w-[720px]">
+                <Table className="document-types">
                   <TableHeader>
                     <TableRow>
                       <TableHead>{t("settings.documentTypesColumnName")}</TableHead>
@@ -363,7 +362,7 @@ export default function Settings() {
                             type="button"
                             variant="ghost"
                             size="icon"
-                            className="h-8 w-8 text-destructive hover:text-destructive"
+                            className="text-destructive hover:text-destructive"
                             disabled={!canManage || documentTypeBusy}
                             onClick={() => void handleRemoveDocumentType(type)}
                             aria-label={t("settings.documentTypesRemove")}
@@ -376,8 +375,9 @@ export default function Settings() {
                   </TableBody>
                 </Table>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                 <Input
+                  aria-label={t("settings.documentTypesPlaceholder")}
                   value={newDocumentTypeLabel}
                   onChange={(event) => setNewDocumentTypeLabel(event.target.value)}
                   placeholder={t("settings.documentTypesPlaceholder")}
@@ -392,7 +392,7 @@ export default function Settings() {
                 <p className="text-xs text-destructive">{t("settings.documentTypesMigrationRequired")}</p>
               )}
               {localDocumentTypes.length > 0 && (
-                <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
                   <span>{t("settings.documentTypesLocalDrafts").replace("{count}", String(localDocumentTypes.length))}</span>
                   <Button type="button" variant="outline" size="sm" disabled={!canManage || documentTypeBusy || documentTypeSchemaMissing} onClick={() => void importLocalDocumentTypes()}>
                     {t("settings.documentTypesImportLocal")}
@@ -408,7 +408,7 @@ export default function Settings() {
 
         {/* Receivables Section */}
         <div>
-          <h2 className="text-lg font-semibold text-foreground mb-4">{t("settings.receivables")}</h2>
+          <h2 id="settings-receivables" className="mb-3 scroll-mt-20 text-lg font-semibold">{t("settings.receivables")}</h2>
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">
@@ -438,7 +438,7 @@ export default function Settings() {
 
         {/* Navigation / Modules visibility */}
         <div>
-          <h2 className="text-lg font-semibold text-foreground mb-4">{t("settings.navigation")}</h2>
+          <h2 id="settings-navigation" className="mb-3 scroll-mt-20 text-lg font-semibold">{t("settings.navigation")}</h2>
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">
@@ -484,7 +484,7 @@ export default function Settings() {
 
         {/* Leases / Occupancy operations */}
         <div>
-          <h2 className="text-lg font-semibold text-foreground mb-4">{t("settings.leases")}</h2>
+          <h2 id="settings-leases" className="mb-3 scroll-mt-20 text-lg font-semibold">{t("settings.leases")}</h2>
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center gap-2">

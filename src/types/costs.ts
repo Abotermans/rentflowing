@@ -69,6 +69,22 @@ export interface CostCategory {
 }
 
 // ===== Cost Entry =====
+/** Server-stamped per occurrence. The rule catalogue and ownership may change later. */
+export interface CostOwnerBasis {
+  propertyId: string;
+  ruleId: string | null;
+  method?: AllocationMethod | null;
+  startDate: string;
+  invoiceCents: number;
+  ownerCents: number;
+  unitCents: Record<string, number>;
+  /** Payment-only evidence can prove cents but not historical millièmes. */
+  base?: number;
+  ownedShares?: number;
+  partial: boolean;
+  absolute: boolean;
+}
+
 export interface CostEntry {
   id: string;
   categoryId: string;
@@ -80,6 +96,7 @@ export interface CostEntry {
   startDate: string;
   endDate: string | null;
   amount: number;
+  ownerBasis?: CostOwnerBasis | null;
   currencyCode: string;
   recognitionMode?: CostRecognitionMode;
   amortizationStartDate?: string | null;

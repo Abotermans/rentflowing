@@ -1,3 +1,4 @@
+import { FormField } from "@/components/shared/FormField";
 import { useRef, useState } from "react";
 import { Check, ChevronsUpDown, Plus, Briefcase } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -5,7 +6,6 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
 import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { usePortfolio } from "@/context/PortfolioContext";
 import { useAuth } from "@/context/AuthContext";
 import { useSettings } from "@/context/SettingsContext";
@@ -13,7 +13,7 @@ import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import { createPortfolioConfirmed } from "@/lib/repo/portfolioCreation";
 
-export function PortfolioSwitcher() {
+export function PortfolioSwitcher({ collapsed = false }: { collapsed?: boolean }) {
   const { portfolios, currentPortfolio, switchPortfolio, refresh, loading } = usePortfolio();
   const { user } = useAuth();
   const { toast } = useToast();
@@ -42,10 +42,11 @@ export function PortfolioSwitcher() {
       setName("");
       setCreateOpen(false);
       try {
-        await refresh();
-        switchPortfolio(attempt.id);
+        await refresh(attempt.id);
+        if (activeUserId.current !== user.id) return;
         toast({ title: t("portfolioSwitcher.created") });
       } catch (error) {
+        if (activeUserId.current !== user.id) return;
         toast({
           title: t("portfolioSwitcher.refreshFailed"),
           description: error instanceof Error ? error.message : String(error),
@@ -69,12 +70,12 @@ export function PortfolioSwitcher() {
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <Button variant="outline" size="sm" className="h-8 gap-2 max-w-[220px]" disabled={loading && !currentPortfolio}>
+          <Button variant="outline" size="sm" aria-label={`${t("portfolioSwitcher.switch")}: ${currentPortfolio?.name ?? t("portfolioSwitcher.none")}`} title={currentPortfolio?.name} className={cn("w-full min-w-0 justify-start gap-2 shadow-none", collapsed && "w-9 justify-center px-0")} disabled={loading}>
             <Briefcase className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">
+            {!collapsed && <><span className="min-w-0 flex-1 truncate text-left text-xs font-semibold">
               {currentPortfolio?.name ?? (loading ? t("common.loading") : t("portfolioSwitcher.none"))}
             </span>
-            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+            <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-50" /></>}
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-64 p-1" align="end">
@@ -107,10 +108,9 @@ export function PortfolioSwitcher() {
         <DialogContent>
           <DialogHeader><DialogTitle>{t("portfolioSwitcher.createTitle")}</DialogTitle></DialogHeader>
           <form id="create-portfolio-form" onSubmit={createPortfolio} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="portfolio-name">{t("portfolioSwitcher.name")}</Label>
+            <FormField htmlFor="portfolio-name" label={t("portfolioSwitcher.name")}>
               <Input id="portfolio-name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t("portfolioSwitcher.namePlaceholder")} />
-            </div>
+            </FormField>
           </form>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>{t("action.cancel")}</Button>

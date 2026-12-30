@@ -3,7 +3,8 @@ import { supabase } from "@/integrations/supabase/client";
 import { singleRowMutationError } from "@/lib/repo/mutationAcknowledgement";
 import { useSettings } from "@/context/SettingsContext";
 import { useToast } from "@/hooks/use-toast";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FormDialogContent as DialogContent } from "@/components/shared/FormDialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Badge } from "@/components/ui/badge";
+import { StatusPill, type StatusTone } from "@/components/shared/StatusBadge";
 import { DateInput } from "@/components/shared/DateInput";
 import { Plus, Eye, Download, Trash2, FileText, Paperclip } from "lucide-react";
 import { formatDate } from "@/lib/formatters";
@@ -64,7 +65,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   leaseId: string;
   portfolioId: string;
-  lease: Pick<Lease, "id" | "lifecycleStage" | "startDate" | "signedDate">;
+  lease: Pick<Lease, "id" | "lifecycleStage" | "startDate" | "signedDate"> & Partial<Pick<Lease, "endDate">>;
   todayISO: string;
   onDocumentsChanged?: () => void;
 }
@@ -140,6 +141,10 @@ function contractualWriteError(error: { code?: string; message: string }): Error
   return new Error(error.message);
 }
 
+function isSignedInitialContract(doc: LeaseDocumentRow): boolean {
+  return doc.document_type === "initial-contract" && doc.status === "signed";
+}
+
 function allowedLeaseDocument(file: File): boolean {
   return leaseDocumentMimeType(file.name, file.type) !== null;
 }
@@ -158,14 +163,14 @@ function missingContractualColumns(error: { message?: string; code?: string } | 
   );
 }
 
-function statusClassName(status: LeaseDocumentStatus): string {
-  if (status === "draft") return "border-slate-300 bg-slate-50 text-slate-700";
-  if (status === "validated") return "border-indigo-200 bg-indigo-50 text-indigo-700";
-  if (status === "sent") return "border-sky-200 bg-sky-50 text-sky-700";
-  if (status === "partially-signed") return "border-amber-200 bg-amber-50 text-amber-700";
-  if (status === "signed") return "border-emerald-200 bg-emerald-50 text-emerald-700";
-  return "border-rose-200 bg-rose-50 text-rose-700";
-}
+const documentTones: Record<LeaseDocumentStatus, StatusTone> = {
+  draft: "neutral",
+  validated: "info",
+  sent: "sent",
+  "partially-signed": "warning",
+  signed: "success",
+  cancelled: "danger",
+};
 
 export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId, lease, todayISO, onDocumentsChanged }: Props) {
   const { t, locale } = useSettings();
@@ -200,6 +205,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
   >(null);
 
   const initialContractExists = useMemo(() => hasInitialContract(leaseId, docs), [docs, leaseId]);
+  const canWithdrawSignature = pendingRevertAction && shouldPromptInitialContractRevert(lease, pendingRevertAction.doc, todayISO);
   const documentTypeDefinitions = useMemo(
     () => buildLeaseDocumentTypeDefinitions(customDocumentTypes),
     [customDocumentTypes],
@@ -256,8 +262,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
       : null);
     setLoading(false);
     setDocs((data ?? []).map((row) => normalizeDocumentRow(row as Partial<LeaseDocumentRow>)));
-    onDocumentsChanged?.();
-  }, [leaseId, onDocumentsChanged, t, toast]);
+  }, [leaseId, t, toast]);
 
   useEffect(() => {
     if (open) {
@@ -297,9 +302,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
   };
 
   const statusBadge = (status: LeaseDocumentStatus) => (
-    <Badge variant="outline" className={`h-5 px-2 py-0 text-[10px] ${statusClassName(status)}`}>
-      {statusLabel(status)}
-    </Badge>
+    <StatusPill tone={documentTones[status]}>{statusLabel(status)}</StatusPill>
   );
 
   const statusLabel = (status: LeaseDocumentStatus) => {
@@ -336,6 +339,39 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
     a.remove();
   };
 
+  const validSignature = (type: LeaseDocumentType, date: string | null) => {
+    if (!date) {
+      toast({ title: t("documents.toast.error"), description: t("documents.error.signedDateRequired"), variant: "destructive" });
+      return false;
+    }
+    if (type === "initial-contract" && (date > lease.startDate || (lease.endDate && date > lease.endDate))) {
+      toast({ title: t("validation.dates.title"), description: t("validation.dates.signedAfterStart"), variant: "destructive" });
+      return false;
+    }
+    return true;
+  };
+
+  const signatureWriteError = (error: { code?: string; message: string }) => {
+    if (error.code === "P0501") return new Error(t("documents.protectedBills"));
+    if (error.code === "P0502") return new Error(t("documents.signatureLocked"));
+    if (error.code === "P0503") return new Error(t("documents.appliedFormula"));
+    return contractualWriteError(error);
+  };
+
+  // A matching document id does not confirm what happened to the schedule.
+  const confirmLeaseSignature = (data: unknown, keep: boolean | null, signingDate?: string | null) => {
+    const signing = signingDate && (lease.lifecycleStage === "draft" || lease.lifecycleStage === "pending-signature");
+    if (keep === null && !signing) return;
+    const saved = (data as { lease?: { lifecycle_stage?: unknown; signed_date?: unknown } })?.lease;
+    const stage = saved?.lifecycle_stage;
+    if (signing && stage === "signed" && saved?.signed_date === signingDate) return;
+    if (keep === false && stage === "pending-signature" && saved?.signed_date === null) return;
+    // A started signed lease can already display as active before the lifecycle update.
+    if (keep && (stage === lease.lifecycleStage ||
+        (lease.lifecycleStage === "active" && stage === "signed" && lease.startDate <= todayISO))) return;
+    throw new Error(t("documents.signatureUnconfirmed"));
+  };
+
   const applyStatusChange = async (
     d: LeaseDocumentRow,
     nextStatus: LeaseDocumentStatus,
@@ -343,23 +379,25 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
     keepLeaseSigned = true,
   ) => {
     if (!canWrite) return false;
+    if (nextStatus === "signed" && !validSignature(d.document_type, nextSignedDate)) return false;
     setActionBusy(true);
     const payload = {
       status: nextStatus,
       signed_date: nextStatus === "signed" ? nextSignedDate : null,
     };
     try {
+      const keep = isSignedInitialContract(d) && nextStatus !== "signed" ? keepLeaseSigned : null;
       const { data, error } = await supabase.rpc("change_contract_document_status", {
         p_document_id: d.id,
         p_portfolio_id: portfolioId,
         p_expected_updated_at: d.updated_at,
         p_status: payload.status,
         p_signed_date: payload.signed_date,
-        p_keep_lease_signed: d.document_type === "initial-contract" && d.status === "signed" && nextStatus !== "signed"
-          ? keepLeaseSigned : null,
+        p_keep_lease_signed: keep,
       });
-      if (error) throw contractualWriteError(error);
+      if (error) throw signatureWriteError(error);
       const updated = confirmedContractDocument(data, { ...d, ...payload });
+      if (d.document_type === "initial-contract") confirmLeaseSignature(data, keep, payload.signed_date);
       setDocs((prev) => prev.map((doc) => doc.id === d.id ? updated : doc));
       if (d.document_type === "initial-contract" && nextStatus === "signed" &&
           (lease.lifecycleStage === "draft" || lease.lifecycleStage === "pending-signature")) {
@@ -383,7 +421,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
       setPendingStatusChange({ docId: d.id, status: nextStatus, signedDate: d.signed_date ?? todayISO });
       return;
     }
-    if (shouldPromptInitialContractRevert(lease, d, todayISO)) {
+    if (isSignedInitialContract(d)) {
       setPendingRevertAction({ kind: "status", doc: d, nextStatus });
       setRevertPromptOpen(true);
       return;
@@ -396,14 +434,14 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
     setActionBusy(true);
     try {
       if (isContractualDocument(d)) {
+        const keep = isSignedInitialContract(d) ? keepLeaseSigned : null;
         const { data, error } = await supabase.rpc("delete_contract_document", {
           p_document_id: d.id,
           p_portfolio_id: portfolioId,
           p_expected_updated_at: d.updated_at,
-          p_keep_lease_signed: d.document_type === "initial-contract" && d.status === "signed"
-            ? keepLeaseSigned : null,
+          p_keep_lease_signed: keep,
         });
-        if (error) throw contractualWriteError(error);
+        if (error) throw signatureWriteError(error);
         if (!data || typeof data !== "object" || Array.isArray(data) ||
             !("document_id" in data) || data.document_id !== d.id ||
             !("lease" in data) || !data.lease || typeof data.lease !== "object" ||
@@ -411,6 +449,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
             (data.lease as { portfolio_id?: unknown }).portfolio_id !== portfolioId) {
           throw new Error("The database did not confirm the document deletion. Reload before retrying.");
         }
+        confirmLeaseSignature(data, keep);
       } else {
         const { data, error } = await supabase.from("lease_documents")
           .delete().eq("id", d.id).eq("portfolio_id", portfolioId)
@@ -444,7 +483,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
   const confirmDelete = async () => {
     if (!deleteDoc) return;
     const d = deleteDoc;
-    if (shouldPromptInitialContractRevert(lease, d, todayISO)) {
+    if (isSignedInitialContract(d)) {
       setDeleteConfirmOpen(false);
       setDeleteDoc(null);
       setPendingRevertAction({ kind: "delete", doc: d });
@@ -501,10 +540,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
       toast({ title: t("documents.toast.error"), description: t("documents.error.initialContractExists"), variant: "destructive" });
       return;
     }
-    if (uploadIsContractual && documentStatus === "signed" && !signedDate) {
-      toast({ title: t("documents.toast.error"), description: t("documents.error.signedDateRequired"), variant: "destructive" });
-      return;
-    }
+    if (uploadIsContractual && documentStatus === "signed" && !validSignature(documentType, signedDate)) return;
     setSaving(true);
     try {
       const { data: userData } = await supabase.auth.getUser();
@@ -545,7 +581,10 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
       if (uploadIsContractual) {
         const result = await supabase.rpc("create_contract_document", { p_document: documentPayload });
         dbErr = result.error;
-        if (!dbErr) insertedRow = confirmedContractDocument(result.data, documentPayload);
+        if (!dbErr) {
+          insertedRow = confirmedContractDocument(result.data, documentPayload);
+          if (documentType === "initial-contract") confirmLeaseSignature(result.data, null, metadataSignedDate);
+        }
       } else {
         const result = await supabase.from("lease_documents")
           .insert(documentPayload).select("*").single();
@@ -599,7 +638,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
 
         <div className="flex items-center justify-end">
           {canWrite && !uploadOpen && (
-            <Button size="sm" className="h-8" onClick={openUpload} disabled={loading || !!documentSchemaError}>
+            <Button size="sm" onClick={openUpload} disabled={loading || !!documentSchemaError}>
               <Plus className="h-4 w-4 mr-1" />{t("documents.upload")}
             </Button>
           )}
@@ -626,7 +665,6 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                   <TableCell className="py-2 min-w-[180px]">
                     <Input
                       id="doc-title"
-                      className="h-8 text-xs"
                       value={title}
                       maxLength={200}
                       placeholder={t("documents.titleField")}
@@ -641,7 +679,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                         if (!isContractualDocumentType(value)) setDocumentStatus("draft");
                       }}
                     >
-                      <SelectTrigger id="doc-type" className="h-8 text-xs">
+                      <SelectTrigger id="doc-type">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -663,7 +701,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                     {uploadIsContractual ? (
                       <div className="space-y-2">
                         <Select value={documentStatus} onValueChange={(value) => setDocumentStatus(value as LeaseDocumentStatus)}>
-                          <SelectTrigger id="doc-status" className="h-8 text-xs">
+                          <SelectTrigger id="doc-status">
                             {statusBadge(documentStatus)}
                           </SelectTrigger>
                           <SelectContent>
@@ -675,7 +713,6 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                         {documentStatus === "signed" && (
                           <DateInput
                             id="doc-signed-date"
-                            className="h-8 text-xs"
                             value={signedDate}
                             aria-label={t("documents.signedDate")}
                             onChange={setSignedDate}
@@ -687,7 +724,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                     )}
                   </TableCell>
                   <TableCell className="py-2">
-                    <DateInput id="doc-date" className="h-8 text-xs min-w-[130px]" value={docDate} onChange={setDocDate} />
+                    <DateInput id="doc-date" value={docDate} onChange={setDocDate} />
                   </TableCell>
                   <TableCell className="py-2 min-w-[150px] text-muted-foreground">
                     <span className="block max-w-[150px] truncate" title={file?.name ?? ""}>{file?.name ?? "—"}</span>
@@ -713,16 +750,16 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                       />
                       <Label
                         htmlFor="doc-file"
-                        className="inline-flex h-8 max-w-[120px] cursor-pointer items-center gap-1 rounded-md border border-input bg-background px-2 text-xs font-medium hover:bg-accent hover:text-accent-foreground"
+                        className="inline-flex h-9 max-w-[150px] cursor-pointer items-center gap-1 rounded-md border border-input bg-background px-2 text-sm font-medium hover:bg-accent hover:text-accent-foreground"
                         title={file?.name ?? t("documents.chooseFile")}
                       >
                         <Paperclip className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">{t("documents.chooseFile")}</span>
                       </Label>
-                      <Button variant="outline" size="sm" className="h-8 px-2" onClick={() => { setUploadOpen(false); resetForm(); }} disabled={saving}>
+                      <Button variant="outline" size="sm" className="px-2" onClick={() => { setUploadOpen(false); resetForm(); }} disabled={saving}>
                         {t("documents.cancel")}
                       </Button>
-                      <Button size="sm" className="h-8 px-2" onClick={handleSave} disabled={saving}>
+                      <Button size="sm" className="px-2" onClick={handleSave} disabled={saving}>
                         {saving ? t("documents.uploading") : t("documents.save")}
                       </Button>
                     </div>
@@ -762,7 +799,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                               }}
                               disabled={actionBusy}
                             >
-                              <SelectTrigger className="h-8 w-[150px] text-xs">
+                              <SelectTrigger>
                                 {statusBadge(pendingStatusChange.status)}
                               </SelectTrigger>
                               <SelectContent>
@@ -772,7 +809,6 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                               </SelectContent>
                             </Select>
                             <DateInput
-                              className="h-8 w-[150px] text-xs"
                               value={pendingStatusChange.signedDate}
                               aria-label={t("documents.signedDate")}
                               onChange={(value) => setPendingStatusChange({ ...pendingStatusChange, signedDate: value })}
@@ -780,7 +816,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                             <div className="flex gap-1">
                               <Button
                                 size="sm"
-                                className="h-7 px-2 text-xs"
+                                className="px-2"
                                 disabled={actionBusy || !pendingStatusChange.signedDate}
                                 onClick={() => {
                                   void applyStatusChange(d, "signed", pendingStatusChange.signedDate).then((saved) => {
@@ -793,7 +829,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                               <Button
                                 size="sm"
                                 variant="outline"
-                                className="h-7 px-2 text-xs"
+                                className="px-2"
                                 disabled={actionBusy}
                                 onClick={() => setPendingStatusChange(null)}
                               >
@@ -803,7 +839,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                           </div>
                         ) : (
                           <Select value={d.status} onValueChange={(value) => requestStatusChange(d, value as LeaseDocumentStatus)} disabled={actionBusy}>
-                            <SelectTrigger className="h-8 w-[150px] text-xs">
+                            <SelectTrigger>
                               {statusBadge(d.status)}
                             </SelectTrigger>
                             <SelectContent>
@@ -830,7 +866,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                       <div className="flex items-center gap-1 justify-end">
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openInTab(d)} aria-label={t("documents.tooltip.view")}>
+                            <Button size="icon" variant="ghost" onClick={() => openInTab(d)} aria-label={t("documents.tooltip.view")}>
                               <Eye className="h-3.5 w-3.5" />
                             </Button>
                           </TooltipTrigger>
@@ -838,7 +874,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => download(d)} aria-label={t("documents.tooltip.download")}>
+                            <Button size="icon" variant="ghost" onClick={() => download(d)} aria-label={t("documents.tooltip.download")}>
                               <Download className="h-3.5 w-3.5" />
                             </Button>
                           </TooltipTrigger>
@@ -846,7 +882,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                         </Tooltip>
                         {canWrite && <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive" onClick={() => requestDelete(d)} aria-label={t("documents.tooltip.delete")}>
+                            <Button size="icon" variant="ghost" className="text-destructive" onClick={() => requestDelete(d)} aria-label={t("documents.tooltip.delete")}>
                               <Trash2 className="h-3.5 w-3.5" />
                             </Button>
                           </TooltipTrigger>
@@ -854,7 +890,7 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
                         </Tooltip>}
                         {canWrite && <Tooltip>
                           <TooltipTrigger asChild>
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={openUpload} aria-label={t("documents.tooltip.attach")}>
+                            <Button size="icon" variant="ghost" onClick={openUpload} aria-label={t("documents.tooltip.attach")}>
                               <Paperclip className="h-3.5 w-3.5" />
                             </Button>
                           </TooltipTrigger>
@@ -887,15 +923,16 @@ export function LeaseDocumentsDialog({ open, onOpenChange, leaseId, portfolioId,
         <AlertDialog open={canWrite && revertPromptOpen} onOpenChange={(nextOpen) => { if (!actionBusy) { setRevertPromptOpen(nextOpen); if (!nextOpen) setPendingRevertAction(null); } }}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>{t("documents.keepLeaseSignedTitle")}</AlertDialogTitle>
-              <AlertDialogDescription>{t("documents.keepLeaseSignedDesc")}</AlertDialogDescription>
+              <AlertDialogTitle>{t(canWithdrawSignature ? "documents.keepLeaseSignedTitle" : "documents.documentOnlyTitle")}</AlertDialogTitle>
+              <AlertDialogDescription>{t(canWithdrawSignature ? "documents.keepLeaseSignedDesc" : "documents.documentOnlyDesc")}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={actionBusy} onClick={event => { event.preventDefault(); void resolveRevertPrompt(false); }}>
+              <AlertDialogCancel disabled={actionBusy}>{t("documents.cancel")}</AlertDialogCancel>
+              {canWithdrawSignature && <Button variant="outline" disabled={actionBusy} onClick={() => void resolveRevertPrompt(false)}>
                 {t("documents.keepLeaseSignedNo")}
-              </AlertDialogCancel>
+              </Button>}
               <AlertDialogAction disabled={actionBusy} onClick={event => { event.preventDefault(); void resolveRevertPrompt(true); }}>
-                {t("documents.keepLeaseSignedYes")}
+                {t(canWithdrawSignature ? "documents.keepLeaseSignedYes" : pendingRevertAction?.kind === "delete" ? "documents.delete" : "documents.save")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

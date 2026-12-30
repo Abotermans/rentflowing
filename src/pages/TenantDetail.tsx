@@ -1,19 +1,21 @@
+import { FormField } from "@/components/shared/FormField";
+import { SectionHeader } from "@/components/shared/SectionHeader";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { useState } from "react";
 import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useBusinessNow } from "@/hooks/use-business-now";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
+import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { ArrowLeft, Mail, Phone, Calendar, CreditCard, MapPin, Clock, MoreVertical, Trash2, ChevronDown, Pencil, Plus, Building2, User, Briefcase, Hash, Receipt } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { getTenantFullName, getLeaseStatus, type Tenant } from "@/types";
 import { getItemTypeLabel, getSourceTypeLabel, isReceivableOutstanding, isReceiptAllocatable, type ReceivableItem } from "@/types/receivables";
@@ -28,6 +30,7 @@ import { useToast } from "@/hooks/use-toast";
 import { formatMoneyGroups, sumMoneyByCurrency } from "@/lib/money";
 import { detailLinkClass } from "@/lib/detailLinks";
 import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
+import { VersionConflictError } from "@/lib/repo";
 
 export default function TenantDetail() {
   const { id } = useParams<{ id: string }>();
@@ -42,11 +45,11 @@ export default function TenantDetail() {
       </div>
     );
   }
-  return <TenantDetailContent tenant={tenant} />;
+  return <TenantDetailContent key={tenant.id} tenant={tenant} />;
 }
 
 function TenantDetailContent({ tenant }: { tenant: Tenant }) {
-  const { leases, units, properties, deleteTenantPersisted, updateTenantPersisted, getCashReceiptsByTenant, getReceivableItemsByTenant } = useAppData();
+  const { leases, units, properties, deleteTenantPersisted, updateTenantPersisted, refreshTenant, getCashReceiptsByTenant, getReceivableItemsByTenant } = useAppData();
   const { t } = useSettings();
   const businessNow = useBusinessNow();
   const canWrite = usePortfolioWriteAccess();
@@ -59,8 +62,10 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
   const [notesOpen, setNotesOpen] = useState(true);
   const [editTenantOpen, setEditTenantOpen] = useState(false);
   const [recordReceiptOpen, setRecordReceiptOpen] = useState(false);
-  const [editNotesOpen, setEditNotesOpen] = useState(false);
-  const [notesDraft, setNotesDraft] = useState("");
+  const [notesDraft, setNotesDraft] = useState<{ notes: string; updatedAt: string; savedNotes?: string } | null>(null);
+  const [notesError, setNotesError] = useState<"tenantDetail.notesConflict" | "tenantDetail.notesLoadFailed" | "tenantDetail.notesSaveFailed" | null>(null);
+  const needsReload = notesError === "tenantDetail.notesConflict" || notesError === "tenantDetail.notesLoadFailed";
+  const [savingNotes, setSavingNotes] = useState(false);
 
   const tenantLeases = leases.filter(l => l.primaryTenantId === tenant.id || l.coTenantIds.includes(tenant.id));
   const activeLease = tenantLeases.find(l => l.lifecycleStage === "active");
@@ -132,24 +137,38 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
   };
 
   const saveNotes = async () => {
-    if (!canWrite) return;
+    if (!canWrite || !notesDraft || savingNotes || needsReload) return;
+    setSavingNotes(true);
     try {
-      await updateTenantPersisted({ ...tenant, notes: notesDraft, updatedAt: new Date().toISOString() });
-      setEditNotesOpen(false);
+      await updateTenantPersisted({ id: tenant.id, notes: notesDraft.notes, updatedAt: notesDraft.updatedAt });
+      setNotesDraft(null);
     } catch (err) {
-      toast({ title: t("common.validationError"), description: err instanceof Error ? err.message : "Notes could not be saved.", variant: "destructive" });
+      setNotesError(err instanceof VersionConflictError ? "tenantDetail.notesConflict" : "tenantDetail.notesSaveFailed");
+    } finally {
+      setSavingNotes(false);
+    }
+  };
+
+  const reloadNotes = async () => {
+    if (!canWrite || !notesDraft || savingNotes) return;
+    setSavingNotes(true);
+    try {
+      const latest = await refreshTenant(tenant.id);
+      setNotesDraft({ ...notesDraft, updatedAt: latest.updatedAt, savedNotes: latest.notes ?? "" });
+      setNotesError(null);
+    } catch {
+      setNotesError("tenantDetail.notesLoadFailed");
+    } finally {
+      setSavingNotes(false);
     }
   };
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/tenants"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.tenants")}</Link>
-        </Button>
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <h1 className="text-2xl font-bold text-foreground">{getTenantFullName(tenant)}</h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+            <h1 className="page-title [overflow-wrap:anywhere]">{getTenantFullName(tenant)}</h1>
             <Badge variant="outline" className="gap-1 font-normal">
               {tenant.kind === "corporation"
                 ? <><Building2 className="h-3 w-3" />{t("tenants.kind.corporation")}</>
@@ -159,7 +178,7 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
           </div>
           {canWrite && <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={t("tenantDetail.moreActions")}>
+              <Button size="icon" variant="ghost" aria-label={t("tenantDetail.moreActions")}>
                 <MoreVertical className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -183,19 +202,16 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
       {/* Contact Info */}
       <Collapsible open={contactOpen} onOpenChange={setContactOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.contactInfo")}</CardTitle>
+        <SectionHeader title={<>{t("detail.contactInfo")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); setEditTenantOpen(true); }}>
+              {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); setEditTenantOpen(true); }}>
                 <Pencil className="h-3.5 w-3.5" />{t("action.edit")}
               </Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", contactOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent>
           <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
@@ -236,14 +252,11 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
       {/* Lease History */}
       <Collapsible open={historyOpen} onOpenChange={setHistoryOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.leaseHistory")}</CardTitle>
+        <SectionHeader title={<>{t("detail.leaseHistory")}</>}>
             <span className="inline-flex items-center justify-center h-7 w-7">
               <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", historyOpen && "rotate-180")} />
             </span>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
         <CardContent>
           {tenantLeases.length === 0 ? (
@@ -286,14 +299,11 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
       {/* Receivables (KPI strip + sortable scrollable table with sticky totals) */}
       <Collapsible open={receivablesOpen} onOpenChange={setReceivablesOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 text-left">{t("leaseDetail.receivables")}</CardTitle>
+          <SectionHeader title={<>{t("leaseDetail.receivables")}</>}>
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", receivablesOpen && "rotate-180")} />
               </span>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
             <CardContent>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4 border-b pb-4 mb-4">
@@ -380,19 +390,16 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
       {/* Recent Cash Receipts */}
       <Collapsible open={receiptsOpen} onOpenChange={setReceiptsOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 justify-start">{t("tenantDetail.recentCashReceipts")}</CardTitle>
+          <SectionHeader title={<>{t("tenantDetail.recentCashReceipts")}</>}>
               <div className="flex items-center gap-2">
-                {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); setRecordReceiptOpen(true); }}>
+                {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); setRecordReceiptOpen(true); }}>
                   <Plus className="h-4 w-4" />{t("payments.recordCashReceipt")}
                 </Button>}
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", receiptsOpen && "rotate-180")} />
                 </span>
               </div>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
           <CardContent>
             {recentReceipts.length === 0 ? (
@@ -437,19 +444,20 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
       {/* Notes */}
       <Collapsible open={notesOpen} onOpenChange={setNotesOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("common.notes")}</CardTitle>
+        <SectionHeader title={<>{t("common.notes")}</>}>
             <div className="flex items-center gap-2">
-              {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); setNotesDraft(tenant.notes ?? ""); setEditNotesOpen(true); }}>
+              {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => {
+                e.stopPropagation();
+                setNotesError(null);
+                setNotesDraft({ notes: tenant.notes ?? "", updatedAt: tenant.updatedAt });
+              }}>
                 <Pencil className="h-3.5 w-3.5" />{t("action.edit")}
               </Button>}
               <span className="inline-flex items-center justify-center h-7 w-7">
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", notesOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
           <CardContent>
             {tenant.notes
@@ -469,18 +477,27 @@ function TenantDetailContent({ tenant }: { tenant: Tenant }) {
         lockTenant
       />
 
-      <Dialog open={canWrite && editNotesOpen} onOpenChange={setEditNotesOpen}>
+      <Dialog open={canWrite && !!notesDraft} onOpenChange={open => { if (!open && !savingNotes) setNotesDraft(null); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("common.notes")}</DialogTitle>
           </DialogHeader>
-          <div className="space-y-2">
-            <Label htmlFor="tenant-notes">{t("common.notes")}</Label>
-            <Textarea id="tenant-notes" rows={6} value={notesDraft} onChange={(e) => setNotesDraft(e.target.value)} />
-          </div>
+          {!needsReload && notesDraft?.savedNotes !== undefined && (
+            <div role="status" className="space-y-1 text-sm">
+              <p className="font-medium">{t("tenantDetail.savedNotes")}</p>
+              <p className="max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-3">{notesDraft.savedNotes || t("tenantDetail.emptyNotes")}</p>
+            </div>
+          )}
+          <FormField htmlFor="tenant-notes" label={t(notesDraft?.savedNotes !== undefined ? "tenantDetail.yourDraft" : "common.notes")} error={notesError && t(notesError)}>
+            <Textarea id="tenant-notes" rows={6} disabled={savingNotes} value={notesDraft?.notes ?? ""} onChange={(e) => notesDraft && setNotesDraft({ ...notesDraft, notes: e.target.value })} />
+          </FormField>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditNotesOpen(false)}>{t("action.cancel")}</Button>
-            <Button onClick={saveNotes}>{t("action.save")}</Button>
+            <Button disabled={savingNotes} variant="outline" onClick={() => setNotesDraft(null)}>{t("action.cancel")}</Button>
+            {needsReload ? (
+              <Button disabled={savingNotes} onClick={reloadNotes}>{t("tenantDetail.reloadNotes")}</Button>
+            ) : (
+              <Button disabled={savingNotes} onClick={saveNotes}>{t(notesDraft?.savedNotes !== undefined ? "tenantDetail.saveDraftNotes" : "action.save")}</Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

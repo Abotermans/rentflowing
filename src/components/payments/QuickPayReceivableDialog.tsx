@@ -1,3 +1,4 @@
+import { FormField } from "@/components/shared/FormField";
 import { useEffect, useMemo, useState } from "react";
 import { localTodayISO } from "@/lib/calendarToday";
 import { useAppData } from "@/context/AppContext";
@@ -14,6 +15,7 @@ import { getSourceTypeLabel } from "@/types/receivables";
 import type { CashReceiptSourceType } from "@/types/receivables";
 import { parsePositiveMoney, positiveMoneyIssue } from "@/lib/validation";
 import { toast as sonnerToast } from "sonner";
+import { useReceiptSubmission } from "./useReceiptSubmission";
 
 interface QuickPayReceivableDialogProps {
   receivableItemId: string | null;
@@ -46,7 +48,7 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
   const [reference, setReference] = useState("");
   const [pickedTenantId, setPickedTenantId] = useState("");
   const [pickedLeaseId, setPickedLeaseId] = useState("");
-  const [saving, setSaving] = useState(false);
+  const { saving, submit } = useReceiptSubmission(open);
 
   useEffect(() => {
     if (!ri) return;
@@ -58,7 +60,6 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
     setReference("");
     setPickedTenantId("");
     setPickedLeaseId("");
-    setSaving(false);
   }, [ri?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const orphanTenantLeases = useMemo(() => {
@@ -88,9 +89,9 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
 
   const handleConfirm = async () => {
     if (!canSave || amt === null) return;
-    setSaving(true);
     try {
-      await quickPayReceivable({
+      const saved = await submit(submission => quickPayReceivable({
+        ...submission,
         receivableItemId: ri.id,
         amountReceived: amt,
         paymentDate: date,
@@ -99,20 +100,19 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
         reference: reference || null,
         tenantIdOverride: isOrphan ? pickedTenantId : null,
         leaseIdOverride: isOrphan ? (pickedLeaseId || null) : null,
-      });
+      }));
+      if (!saved) return;
       sonnerToast.success(t("payments.quickPay.toastSuccess"));
       onOpenChange(false);
     } catch (error) {
       sonnerToast.error(t("settings.saveFailed"), {
         description: error instanceof Error ? error.message : String(error),
       });
-    } finally {
-      setSaving(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={value => { if (!saving) onOpenChange(value); }}>
       <DialogContent>
         <DialogHeader><DialogTitle>{t("payments.quickPay.title")}</DialogTitle></DialogHeader>
 
@@ -120,8 +120,7 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
 
           {isOrphan && (
             <>
-              <div>
-                <Label>{t("payments.quickPay.tenantRequired")}</Label>
+              <FormField label={t("payments.quickPay.tenantRequired")}>
                 <Select value={pickedTenantId || "__none__"} onValueChange={v => { const nv = v === "__none__" ? "" : v; setPickedTenantId(nv); setPickedLeaseId(""); }}>
                   <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectTenant")} /></SelectTrigger>
                   <SelectContent>
@@ -131,10 +130,9 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
                     ))}
                   </SelectContent>
                 </Select>
-              </div>
+              </FormField>
               {pickedTenantId && orphanTenantLeases.length > 0 && (
-                <div>
-                  <Label>{t("payments.quickPay.leaseOptional")}</Label>
+                <FormField label={t("payments.quickPay.leaseOptional")}>
                   <Select value={pickedLeaseId || "__none__"} onValueChange={v => setPickedLeaseId(v === "__none__" ? "" : v)}>
                     <SelectTrigger><SelectValue placeholder={t("payments.dialog.selectLease")} /></SelectTrigger>
                     <SelectContent>
@@ -144,7 +142,7 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
+                </FormField>
               )}
             </>
           )}
@@ -159,13 +157,11 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
             {hint && <p className="text-xs text-muted-foreground mt-1">{hint}</p>}
           </div>
 
-          <div>
-            <Label>{t("payments.quickPay.paymentDate")}</Label>
+          <FormField label={t("payments.quickPay.paymentDate")}>
             <DateInput value={date} onChange={setDate} />
-          </div>
+          </FormField>
 
-          <div>
-            <Label>{t("payments.quickPay.sourceType")}</Label>
+          <FormField label={t("payments.quickPay.sourceType")}>
             <Select value={sourceType} onValueChange={v => setSourceType(v as CashReceiptSourceType)}>
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
@@ -174,21 +170,19 @@ export function QuickPayReceivableDialog({ receivableItemId, onOpenChange }: Qui
                 ))}
               </SelectContent>
             </Select>
-          </div>
+          </FormField>
 
-          <div>
-            <Label>{t("payments.quickPay.payerName")}</Label>
+          <FormField label={t("payments.quickPay.payerName")}>
             <Input value={payerName} onChange={e => setPayerName(e.target.value)} />
-          </div>
+          </FormField>
 
-          <div>
-            <Label>{t("payments.quickPay.reference")}</Label>
+          <FormField label={t("payments.quickPay.reference")}>
             <Input value={reference} onChange={e => setReference(e.target.value)} placeholder={t("payments.dialog.referencePh")} />
-          </div>
+          </FormField>
 
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>
+          <Button variant="outline" disabled={saving} onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>
           <Button onClick={handleConfirm} disabled={!canSave}>
             {t("payments.quickPay.confirm")}
           </Button>

@@ -10,7 +10,7 @@ import { AuthProvider } from "@/context/AuthContext";
 import { PortfolioProvider } from "@/context/PortfolioContext";
 import { RequireAuth } from "@/components/auth/RequireAuth";
 import { AppLayout } from "@/components/layout/AppLayout";
-import { useSettings } from "@/context/SettingsContext";
+import { LoadingState } from "@/components/shared/PageState";
 
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Properties = lazy(() => import("./pages/Properties"));
@@ -22,6 +22,7 @@ const TenantDetail = lazy(() => import("./pages/TenantDetail"));
 const Leases = lazy(() => import("./pages/Leases"));
 const LeaseDetail = lazy(() => import("./pages/LeaseDetail"));
 const Payments = lazy(() => import("./pages/Payments"));
+const Loans = lazy(() => import("./pages/Loans"));
 const Maintenance = lazy(() => import("./pages/Maintenance"));
 const MaintenanceDetail = lazy(() => import("./pages/MaintenanceDetail"));
 const Vendors = lazy(() => import("./pages/Vendors"));
@@ -41,22 +42,17 @@ const ResetPassword = lazy(() => import("./pages/auth/ResetPassword"));
 const AcceptInvite = lazy(() => import("./pages/auth/AcceptInvite"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 
-function RouteFallback() {
-  const { t } = useSettings();
-  return <div role="status" className="flex min-h-40 items-center justify-center text-sm text-muted-foreground">{t("common.loading")}</div>;
-}
-
 const App = () => (
-  <TooltipProvider>
-        <Toaster />
-        <Sonner />
+  <TooltipProvider delayDuration={350}>
         <BrowserRouter>
           <AuthProvider>
             <PortfolioProvider>
               <SettingsProvider>
+                <Toaster />
+                <Sonner />
               <AppProvider>
                 <OverrideProvider>
-                  <Suspense fallback={<RouteFallback />}>
+                  <Suspense fallback={<LoadingState />}>
                     <Routes>
                     {/* Public auth routes */}
                     <Route path="/login" element={<Login />} />
@@ -77,6 +73,8 @@ const App = () => (
                   <Route path="/leases" element={<Leases />} />
                   <Route path="/leases/:id" element={<LeaseDetail />} />
                   <Route path="/payments" element={<Payments />} />
+                  <Route path="/loans" element={<Loans />} />
+                  <Route path="/loans/:id" element={<Loans />} />
                   <Route path="/maintenance" element={<Maintenance />} />
                   <Route path="/maintenance/:id" element={<MaintenanceDetail />} />
                   <Route path="/vendors" element={<Vendors />} />

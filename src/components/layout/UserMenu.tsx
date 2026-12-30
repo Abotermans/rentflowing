@@ -13,11 +13,13 @@ import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/hooks/use-toast";
 import { useSettings } from "@/context/SettingsContext";
 
-export function UserMenu() {
+export function UserMenu({ expanded = false }: { expanded?: boolean }) {
   const { user, signOut } = useAuth();
   const { toast } = useToast();
   const { t } = useSettings();
   const navigate = useNavigate();
+  const displayName = typeof user?.user_metadata?.full_name === "string" && user.user_metadata.full_name.trim()
+    ? user.user_metadata.full_name : user?.email?.split("@")[0] ?? t("userMenu.account");
 
   const initials = (user?.email?.[0] ?? "U").toUpperCase();
 
@@ -33,8 +35,9 @@ export function UserMenu() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="h-8 w-8 rounded-full bg-primary/10" aria-label={t("userMenu.account")} title={t("userMenu.account")}>
-          <span className="text-sm font-medium text-primary">{initials}</span>
+        <Button variant="ghost" size={expanded ? "default" : "icon"} className={expanded ? "h-auto min-h-12 w-full justify-start gap-3 px-2 py-2" : "rounded-full bg-primary/10"} aria-label={t("userMenu.account")} title={t("userMenu.account")}>
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary">{initials}</span>
+          {expanded && <span className="min-w-0 text-left"><span className="block truncate text-xs font-semibold">{displayName}</span><span className="block truncate text-xs text-muted-foreground">{t("userMenu.signedIn")}</span></span>}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-56">

@@ -4,6 +4,7 @@ import { ReceivableItem, CashReceipt, ReceiptAllocation } from "../../types/rece
 import { MaintenanceTicket } from "../../types/maintenance.ts";
 import { CostCategory, CostEntry, AllocationRule, AllocationRuleUnitShare, CostAllocationResult } from "../../types/costs.ts";
 import type { LeaseAmendment, LeaseAmendmentChange } from "../../types/amendments.ts";
+import type { ChargesReconciliation } from "../../types/chargesReconciliation.ts";
 
 // ===== Validation Result Types =====
 
@@ -43,6 +44,7 @@ export interface IntegrityState {
   amendments: readonly LeaseAmendment[];
   amendmentChanges: readonly LeaseAmendmentChange[];
   receivableItems: readonly ReceivableItem[];
+  chargesReconciliations?: readonly ChargesReconciliation[];
   cashReceipts: readonly CashReceipt[];
   allocations: readonly ReceiptAllocation[];
   tickets: readonly MaintenanceTicket[];

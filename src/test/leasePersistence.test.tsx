@@ -11,6 +11,7 @@ const mock = vi.hoisted(() => ({
   role: "editor" as "editor" | "viewer",
   nextId: 0,
   loadPortfolio: vi.fn(),
+  loadLeaseSnapshot: vi.fn(),
   loadLeaseReceivables: vi.fn(),
   insertAsync: vi.fn(),
   insertReturningAsync: vi.fn(),
@@ -51,6 +52,7 @@ vi.mock("@/context/SettingsContext", () => ({
 vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast: mock.toast }) }));
 vi.mock("@/lib/repo", () => ({
   loadPortfolio: mock.loadPortfolio,
+  loadLeaseSnapshot: mock.loadLeaseSnapshot,
   loadLeaseReceivables: mock.loadLeaseReceivables,
   newId: () => `id-${++mock.nextId}`,
   saveCostEntryWithAllocations: mock.saveCostEntryWithAllocations,
@@ -237,6 +239,45 @@ describe("AppContext persistence", () => {
     mock.toast.mockReset();
   });
 
+  it.each(["create", "edit", "assignments", "close"])("ignores a late lease %s result in a different portfolio", async action => {
+    const lease = { ...leaseDraft, id: "lease-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" } as Lease;
+    const other = { ...snapshot().tenants[0], id: "other", portfolioId: "portfolio-2" };
+    mock.loadPortfolio.mockResolvedValueOnce({ ...snapshot(), leases: [lease], leaseUnitAssignments: [savedAssignment] })
+      .mockResolvedValue({ ...snapshot(), properties: [], tenants: [other] });
+    let finish!: () => void;
+    const response = new Promise<void>(resolve => { finish = resolve; }).then(() => ({
+      lease, assignments: [savedAssignment], tenants: snapshot().tenants, receivables: [],
+      removedReceivableIds: [], units: [], amendments: [],
+    }));
+    for (const rpc of [mock.createLeaseWithSchedule, mock.saveLeaseWithTenantStatuses, mock.saveLeaseWithAssignments, mock.closeLeaseAtomically])
+      rpc.mockReturnValueOnce(response);
+    const { result, rerender } = renderHook(() => useAppData(), { wrapper });
+    await waitFor(() => expect(result.current.leases).toHaveLength(1));
+    const app = result.current;
+    const pending = action === "create" ? app.addLease(leaseDraft, { receivableAssignments: assignmentDrafts })
+      : action === "edit" ? app.updateLeasePersisted(lease)
+      : action === "assignments" ? app.updateLeaseWithAssignmentsPersisted(lease, [savedAssignment])
+      : app.finalizeLeasePersisted({ ...lease, lifecycleStage: "ended", endDate: "2026-01-31" });
+    mock.currentPortfolioId = "portfolio-2";
+    rerender();
+    await waitFor(() => expect(result.current.tenants).toEqual([other]));
+    await act(async () => { finish(); await pending; });
+    expect(result.current.tenants).toEqual([other]);
+    expect(result.current.leases).toEqual([]);
+    expect(mock.loadLeaseReceivables).not.toHaveBeenCalled();
+  });
+
+  it("retains unlinked arrears only when covered by the current portfolio", async () => {
+    const debt = { ...receivable("unlinked", "EUR", "2026-01-01"), portfolioId: "portfolio-1",
+      tenantId: null, leaseId: null, propertyId: null, unitId: null };
+    mock.loadPortfolio.mockResolvedValue({
+      ...snapshot(), receivableItems: [debt, { ...debt, id: "foreign", portfolioId: "other", tenantId: "tenant-1" }],
+    });
+    const { result } = renderHook(() => useAppData(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.receivableItems).toEqual([debt]);
+  });
+
   it("does not report cancelled or written-off receivables as tenant or lease debt", async () => {
     const lease = { ...leaseDraft, id: "lease-1", createdAt: "2026-01-01", updatedAt: "2026-01-01" } as Lease;
     const items = [
@@ -288,7 +329,7 @@ describe("AppContext persistence", () => {
     expect(result.current.leases).toHaveLength(1);
     expect(result.current.leaseUnitAssignments.map(row => row.unitId)).toEqual(["unit-1", "unit-2"]);
     expect(mock.createLeaseWithSchedule).toHaveBeenCalledWith(
-      expect.objectContaining({ leaseReference: "TEST-LEASE" }),
+      expect.objectContaining({ leaseReference: "TEST-LEASE", keys: [] }),
       expect.arrayContaining([expect.objectContaining({ unitId: "unit-1" }), expect.objectContaining({ unitId: "unit-2" })]),
       expect.any(Array), expect.any(Array), "portfolio-1",
     );
@@ -313,6 +354,36 @@ describe("AppContext persistence", () => {
     );
     expect(result.current.tenants[0].status).toBe("active");
     expect(mock.updateAsync).not.toHaveBeenCalledWith("tenants", expect.anything(), expect.anything());
+  });
+
+  it("preserves an explicitly supplied key inventory on creation", async () => {
+    const { result } = renderHook(() => useAppData(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const keys: NonNullable<Lease["keys"]> = [{
+      id: "key-1", kind: "key", label: "Front door", handedOverDate: null, returnedDate: null,
+    }];
+    await act(async () => {
+      await result.current.addLease({ ...leaseDraft, keys }, { receivableAssignments: assignmentDrafts });
+    });
+    expect(mock.createLeaseWithSchedule.mock.calls[0][0].keys).toEqual(keys);
+  });
+
+  it("refreshes a document-driven lease change without entering global loading", async () => {
+    const { result } = renderHook(() => useAppData(), { wrapper });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { await result.current.addLease(leaseDraft, { receivableAssignments: assignmentDrafts }); });
+    const lease = result.current.leases[0];
+    const refreshedAt = new Date(Date.parse(lease.updatedAt) + 1000).toISOString();
+    mock.loadLeaseSnapshot.mockResolvedValueOnce({ id: lease.id, lifecycleStage: "signed", signedDate: refreshedAt.slice(0, 10), updatedAt: refreshedAt });
+    const reloads = mock.loadPortfolio.mock.calls.length;
+    await act(async () => { await result.current.refreshLease(lease.id); });
+    expect(result.current.loading).toBe(false);
+    expect(mock.loadPortfolio).toHaveBeenCalledTimes(reloads);
+    expect(result.current.leases[0]).toMatchObject({ id: lease.id, lifecycleStage: "signed", unitId: "unit-1", primaryTenantId: "tenant-1" });
+    const saved = result.current.leases[0];
+    mock.loadLeaseSnapshot.mockResolvedValueOnce({ ...saved, lifecycleStage: "draft", updatedAt: lease.updatedAt });
+    await act(async () => { await result.current.refreshLease(lease.id); });
+    expect(result.current.leases[0]).toBe(saved);
   });
 
   it("keeps the server version when deriving a stale tenant status on load", async () => {

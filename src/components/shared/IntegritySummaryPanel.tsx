@@ -1,5 +1,5 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import { StatusPill } from "./StatusBadge";
 import { ShieldCheck, ShieldX, AlertTriangle, Lightbulb, Info } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ValidationResult, IntegrityWarning } from "@/lib/integrity/types";
@@ -43,15 +43,15 @@ export function IntegritySummaryPanel({
             {title}
           </CardTitle>
           {allowed ? (
-            <Badge variant="outline" className="bg-success/15 text-success border-success/30 text-xs font-medium gap-1">
+            <StatusPill tone="success">
               <ShieldCheck className="h-3 w-3" />
               Deletable
-            </Badge>
+            </StatusPill>
           ) : (
-            <Badge variant="outline" className="bg-destructive/15 text-destructive border-destructive/30 text-xs font-medium gap-1">
+            <StatusPill tone="danger">
               <ShieldX className="h-3 w-3" />
               Delete blocked
-            </Badge>
+            </StatusPill>
           )}
         </div>
       </CardHeader>

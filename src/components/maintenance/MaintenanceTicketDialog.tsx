@@ -5,7 +5,6 @@ import { useSettings } from "@/context/SettingsContext";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/shared/FormField";
 import { PriorityLabel } from "@/components/shared/PriorityLabel";
@@ -126,8 +125,8 @@ export function MaintenanceTicketDialog({
           <FormField label={t("maintenance.titleField")} required error={errors.title}>
             <Input value={form.title} aria-invalid={!!errors.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} placeholder={t("maintenance.briefPlaceholder")} />
           </FormField>
-          <div><Label>{t("common.description")}</Label><Textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} /></div>
-          <div className="grid grid-cols-2 gap-4">
+          <FormField label={t("common.description")}><Textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} /></FormField>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <FormField label={t("maintenance.property")} required error={errors.propertyId}>
               <Select value={form.propertyId} onValueChange={v => setForm(f => ({ ...f, propertyId: v, unitId: "" }))} disabled={lockUnit}>
                 <SelectTrigger aria-invalid={!!errors.propertyId}><SelectValue placeholder={t("maintenance.selectProperty")} /></SelectTrigger>
@@ -141,7 +140,7 @@ export function MaintenanceTicketDialog({
               </Select>
             </FormField>
           </div>
-          <div><Label>{t("maintenance.tenantOptional")}</Label>
+          <FormField label={t("maintenance.tenantOptional")}>
             <Select value={form.tenantId ?? "none"} onValueChange={v => setForm(f => ({ ...f, tenantId: v === "none" ? null : v }))}>
               <SelectTrigger><SelectValue placeholder={t("maintenance.selectTenant")} /></SelectTrigger>
               <SelectContent>
@@ -149,29 +148,29 @@ export function MaintenanceTicketDialog({
                 {tenants.map(tn => <SelectItem key={tn.id} value={tn.id}>{getTenantFullName(tn)}</SelectItem>)}
               </SelectContent>
             </Select>
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.category")}</Label>
+          </FormField>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.category")}>
               <Select value={form.category} onValueChange={v => setForm(f => ({ ...f, category: v as MaintenanceCategory }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_CATEGORY_KEYS) as MaintenanceCategory[]).map(c => <SelectItem key={c} value={c}>{t(MAINTENANCE_CATEGORY_KEYS[c])}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("maintenance.priority")}</Label>
+            </FormField>
+            <FormField label={t("maintenance.priority")}>
               <Select value={form.priority} onValueChange={v => setForm(f => ({ ...f, priority: v as MaintenancePriority }))}>
                 <SelectTrigger><PriorityLabel priority={form.priority} /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_PRIORITY_KEYS) as MaintenancePriority[]).map(p => <SelectItem key={p} value={p} textValue={t(MAINTENANCE_PRIORITY_KEYS[p])}><PriorityLabel priority={p} /></SelectItem>)}</SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.status")}</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.status")}>
               <Select value={form.status} onValueChange={v => setForm(f => ({ ...f, status: v as MaintenanceStatus }))}>
                 <SelectTrigger><StatusBadge status={form.status} /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_STATUS_KEYS) as MaintenanceStatus[]).map(s => <SelectItem key={s} value={s} textValue={t(MAINTENANCE_STATUS_KEYS[s])}><StatusBadge status={s} /></SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("maintenance.assignedVendor")}</Label>
+            </FormField>
+            <FormField label={t("maintenance.assignedVendor")}>
               <Select value={form.assignedVendorId ?? "none"} onValueChange={v => setForm(f => ({ ...f, assignedVendorId: v === "none" ? null : v }))}>
                 <SelectTrigger><SelectValue placeholder={t("maintenance.selectVendor")} /></SelectTrigger>
                 <SelectContent>
@@ -179,14 +178,14 @@ export function MaintenanceTicketDialog({
                   {vendors.filter(v => v.status === "active").map(v => <SelectItem key={v.id} value={v.id}>{v.vendorName}</SelectItem>)}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.scheduledDate")}</Label><DateInput value={form.scheduledDate ?? ""} onChange={value => setForm(f => ({ ...f, scheduledDate: value || null }))} /></div>
-            <div><Label>{t("maintenance.completedDate")}</Label><DateInput value={form.completedDate ?? ""} onChange={value => setForm(f => ({ ...f, completedDate: value || null }))} /></div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.scheduledDate")}><DateInput value={form.scheduledDate ?? ""} onChange={value => setForm(f => ({ ...f, scheduledDate: value || null }))} /></FormField>
+            <FormField label={t("maintenance.completedDate")}><DateInput value={form.completedDate ?? ""} onChange={value => setForm(f => ({ ...f, completedDate: value || null }))} /></FormField>
           </div>
-          <div><Label>{t("maintenance.internalNotes")}</Label><Textarea value={form.internalNotes} onChange={e => setForm(f => ({ ...f, internalNotes: e.target.value }))} rows={3} /></div>
-          <div><Label>{t("maintenance.residentNotes")}</Label><Textarea value={form.residentVisibleNotes} onChange={e => setForm(f => ({ ...f, residentVisibleNotes: e.target.value }))} rows={2} /></div>
+          <FormField label={t("maintenance.internalNotes")}><Textarea value={form.internalNotes} onChange={e => setForm(f => ({ ...f, internalNotes: e.target.value }))} rows={3} /></FormField>
+          <FormField label={t("maintenance.residentNotes")}><Textarea value={form.residentVisibleNotes} onChange={e => setForm(f => ({ ...f, residentVisibleNotes: e.target.value }))} rows={2} /></FormField>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>

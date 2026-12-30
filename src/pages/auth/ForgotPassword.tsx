@@ -1,14 +1,16 @@
+import { useUiText } from "@/i18n/UiText";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { FormField } from "@/components/shared/FormField";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/hooks/use-toast";
 import { isValidEmail } from "@/lib/validation";
 
 export default function ForgotPassword() {
+  const t = useUiText();
   const { resetPasswordForEmail } = useAuth();
   const { toast } = useToast();
   const [email, setEmail] = useState("");
@@ -19,14 +21,14 @@ export default function ForgotPassword() {
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!emailValid) {
-      toast({ title: "Check your email", description: "Enter a valid email address.", variant: "destructive" });
+      toast({ title: t("account.check"), description: t("login.invalid"), variant: "destructive" });
       return;
     }
     setBusy(true);
     const { error } = await resetPasswordForEmail(email);
     setBusy(false);
     if (error) {
-      toast({ title: "Could not send", description: error.message, variant: "destructive" });
+      toast({ title: t("account.sendError"), description: error.message, variant: "destructive" });
       return;
     }
     setSent(true);
@@ -36,23 +38,22 @@ export default function ForgotPassword() {
     <div className="min-h-screen flex items-center justify-center bg-muted/30 p-4">
       <Card className="w-full max-w-md">
         <CardHeader>
-          <CardTitle>Reset your password</CardTitle>
-          <CardDescription>We'll email you a secure link.</CardDescription>
+          <CardTitle>{t("account.reset")}</CardTitle>
+          <CardDescription>{t("account.resetHelp")}</CardDescription>
         </CardHeader>
         <CardContent>
           {sent ? (
             <div className="space-y-4">
-              <p className="text-sm text-muted-foreground">If an account exists for <strong>{email}</strong>, a reset link is on its way.</p>
-              <Button asChild variant="outline" className="w-full"><Link to="/login">Back to sign in</Link></Button>
+              <p className="text-sm text-muted-foreground">{t("account.exists")} <strong>{email}</strong>{t("account.sent")}</p>
+              <Button asChild variant="outline" className="w-full"><Link to="/login">{t("account.back")}</Link></Button>
             </div>
           ) : (
             <form onSubmit={onSubmit} className="space-y-4">
-              <div className="space-y-2">
-                <Label htmlFor="email">Email</Label>
-                <Input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} aria-invalid={email.length > 0 && !emailValid} />
-              </div>
-              <Button type="submit" className="w-full" disabled={busy || !emailValid}>{busy ? "Sending…" : "Send reset link"}</Button>
-              <p className="text-sm text-center"><Link to="/login" className="text-primary hover:underline">Back to sign in</Link></p>
+              <FormField htmlFor="email" label={t("profile.emailTitle")} error={!!email && !emailValid && t("login.invalid")}>
+                <Input type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              </FormField>
+              <Button type="submit" className="w-full" disabled={busy || !emailValid}>{busy ? t("account.sending") : t("account.send")}</Button>
+              <p className="text-sm text-center"><Link to="/login" className="text-primary hover:underline">{t("account.back")}</Link></p>
             </form>
           )}
         </CardContent>

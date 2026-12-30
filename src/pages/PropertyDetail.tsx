@@ -1,8 +1,11 @@
+import { formatPercent } from "@/lib/formatters";
+import { SectionHeader } from "@/components/shared/SectionHeader";
+import { FormField } from "@/components/shared/FormField";
 import { useState } from "react";
 import { useParams, Link, useNavigate } from "react-router-dom";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,7 +20,7 @@ import { StatusBadge } from "@/components/shared/StatusBadge";
 import { DateInput } from "@/components/shared/DateInput";
 import { ArrowLeft, CheckCircle2, XCircle, Clock, Ban, Archive, TrendingUp, DoorOpen, Plus, Eye, Pencil, Trash2, AlertTriangle, MoreVertical } from "lucide-react";
 import { ChevronDown } from "lucide-react";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { formatCurrency, formatArea, formatDate, getCountryName, UNIT_TYPE_KEYS } from "@/lib/formatters";
@@ -86,9 +89,9 @@ type UnitFormData = Omit<Unit, "id" | "createdAt" | "updatedAt">;
 export default function PropertyDetail() {
   const businessNow = useBusinessNow();
   const { id } = useParams<{ id: string }>();
-  const { properties, units, leases, receivableItems, cashReceipts, costEntries, leaseUnitAssignments, getPropertyStats, addUnitPersisted, updateUnitPersisted, deleteUnitPersisted, savePropertyWithOwnersPersisted, deleteProperty, getActiveLease, tenants, getCostEntriesByProperty, getAllocationResultsByProperty, getOwnersForProperty } = useAppData();
+  const { properties, units, leases, receivableItems, cashReceipts, costEntries, allocationRules, leaseUnitAssignments, getPropertyStats, addUnitPersisted, updateUnitPersisted, deleteUnitPersisted, savePropertyWithOwnersPersisted, deleteProperty, getActiveLease, tenants, getCostEntriesByProperty, getAllocationResultsByProperty, getOwnersForProperty } = useAppData();
   const { toast } = useToast();
-  const { t } = useSettings();
+  const { t, locale: uiLocale } = useSettings();
   const canWrite = usePortfolioWriteAccess();
   const navigate = useNavigate();
   const integrityState = useIntegrityState();
@@ -290,23 +293,20 @@ export default function PropertyDetail() {
   ].filter(Boolean).join(", ");
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       {/* Header */}
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/properties"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.properties")}</Link>
-        </Button>
-        <div className="flex items-start justify-between">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold text-foreground">{property.name}</h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <h1 className="page-title [overflow-wrap:anywhere]">{property.name}</h1>
               <StatusBadge status={property.status} />
             </div>
           </div>
           {canWrite && <div className="flex items-center gap-2">
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={t("propertyDetail.moreActions")}>
+                <Button size="icon" variant="ghost" aria-label={t("propertyDetail.moreActions")}>
                   <MoreVertical className="h-4 w-4" />
                 </Button>
               </DropdownMenuTrigger>
@@ -349,19 +349,16 @@ export default function PropertyDetail() {
       <div className="grid gap-6 lg:grid-cols-2">
         <Collapsible open={overviewOpen} onOpenChange={setOverviewOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.overview")}</CardTitle>
+          <SectionHeader title={<>{t("detail.overview")}</>}>
               <div className="flex items-center gap-2">
-                {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); openEditProperty(); }}>
+                {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); openEditProperty(); }}>
                   <Pencil className="h-3.5 w-3.5" />{t("action.edit")}
                 </Button>}
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", overviewOpen && "rotate-180")} />
                 </span>
               </div>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
           <CardContent className="space-y-3">
             <div className="flex justify-between"><span className="text-sm text-muted-foreground">{t("properties.reference")}</span><span className="text-sm font-medium text-foreground font-mono">{property.referenceCode}</span></div>
@@ -378,19 +375,16 @@ export default function PropertyDetail() {
         </Collapsible>
         <Collapsible open={localSettingsOpen} onOpenChange={setLocalSettingsOpen}>
         <Card>
-          <CollapsibleTrigger asChild>
-            <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-              <CardTitle className="text-base font-medium flex-1 justify-start">{t("detail.localSettings")}</CardTitle>
+          <SectionHeader title={<>{t("detail.localSettings")}</>}>
               <div className="flex items-center gap-2">
-                {canWrite && <Button variant="outline" size="sm" className="h-8 gap-1" onClick={(e) => { e.stopPropagation(); openEditProperty(); }}>
+                {canWrite && <Button variant="outline" size="sm" className="gap-1" onClick={(e) => { e.stopPropagation(); openEditProperty(); }}>
                   <Pencil className="h-3.5 w-3.5" />{t("action.edit")}
                 </Button>}
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", localSettingsOpen && "rotate-180")} />
                 </span>
               </div>
-            </CardHeader>
-          </CollapsibleTrigger>
+            </SectionHeader>
           <CollapsibleContent>
           <CardContent className="space-y-3">
             <div className="flex justify-between"><span className="text-sm text-muted-foreground">{t("properties.locale")}</span><span className="text-sm font-medium text-foreground font-mono">{property.locale}</span></div>
@@ -407,9 +401,7 @@ export default function PropertyDetail() {
       {/* Units */}
       <Collapsible open={unitsOpen} onOpenChange={setUnitsOpen}>
       <Card>
-        <CollapsibleTrigger asChild>
-          <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-            <CardTitle className="text-base font-medium flex-1 justify-start">{t("nav.units")}</CardTitle>
+        <SectionHeader title={<>{t("nav.units")}</>}>
             <div className="flex items-center gap-2">
               {canWrite && <Button size="sm" onClick={(e) => { e.stopPropagation(); openAddUnit(); }}>
                 <Plus className="h-4 w-4 mr-1.5" />{t("units.add")}
@@ -418,8 +410,7 @@ export default function PropertyDetail() {
                 <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", unitsOpen && "rotate-180")} />
               </span>
             </div>
-          </CardHeader>
-        </CollapsibleTrigger>
+          </SectionHeader>
         <CollapsibleContent>
           {propertyUnits.length === 0 ? (
             <CardContent className="py-12 text-center">
@@ -487,10 +478,10 @@ export default function PropertyDetail() {
                           </TableCell>
                           {canWrite && <TableCell className="text-right">
                             <div className="flex justify-end gap-1">
-                              <Button variant="ghost" size="icon" className="h-8 w-8" asChild aria-label={`View ${u.unitCode}`} title={`View ${u.unitCode}`}>
+                              <Button variant="ghost" size="icon" asChild aria-label={`View ${u.unitCode}`} title={`View ${u.unitCode}`}>
                                 <Link to={`/units/${u.id}`}><Eye className="h-3.5 w-3.5" /></Link>
                               </Button>
-                              <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Edit ${u.unitCode}`} title={`Edit ${u.unitCode}`} onClick={() => openEditUnit(u)}><Pencil className="h-3.5 w-3.5" /></Button>
+                              <Button variant="ghost" size="icon" aria-label={`Edit ${u.unitCode}`} title={`Edit ${u.unitCode}`} onClick={() => openEditUnit(u)}><Pencil className="h-3.5 w-3.5" /></Button>
                               <DeleteDialog entityType="unit" entityId={u.id} entityLabel="unit" onDelete={handleDeleteUnit} />
                             </div>
                           </TableCell>}
@@ -510,7 +501,7 @@ export default function PropertyDetail() {
       {(() => {
         const overview = buildCostOverview(
           getCostEntriesByProperty(property.id), getAllocationResultsByProperty(property.id),
-          [property], propertyUnits,
+          [property], propertyUnits, allocationRules,
         );
         const totals = overview.properties.find(item => item.propertyId === property.id);
         const unitBurden = overview.units.flatMap(summary => {
@@ -523,16 +514,11 @@ export default function PropertyDetail() {
         return (
           <Collapsible open={costsOpen} onOpenChange={setCostsOpen}>
           <Card>
-            <CollapsibleTrigger asChild>
-              <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-                <CardTitle className="text-base font-medium flex-1 justify-start">
-                  {t("costs.costsTaxes")}
-                </CardTitle>
+            <SectionHeader title={<>{t("costs.costsTaxes")}</>}>
                 <span className="inline-flex items-center justify-center h-7 w-7">
                   <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", costsOpen && "rotate-180")} />
                 </span>
-              </CardHeader>
-            </CollapsibleTrigger>
+              </SectionHeader>
             <CollapsibleContent>
             <CardContent className="space-y-4">
               {overview.allocationExcesses.length > 0 && (
@@ -599,46 +585,42 @@ export default function PropertyDetail() {
             <DialogTitle>{editingUnit ? t("units.edit") : t("units.add")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 mt-6">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("units.code")} *</Label>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("units.code")} required>
                 <Input value={unitForm.unitCode} onChange={e => setUnitForm(f => ({ ...f, unitCode: e.target.value }))} placeholder="e.g. PAR-A01" />
-              </div>
-              <div>
-                <Label>{t("units.label")} *</Label>
+              </FormField>
+              <FormField label={t("units.label")} required>
                 <Input value={unitForm.unitLabel} onChange={e => setUnitForm(f => ({ ...f, unitLabel: e.target.value }))} placeholder="e.g. Appt 1er gauche" />
-              </div>
+              </FormField>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("units.type")} *</Label>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("units.type")} required>
                 <Select value={unitForm.unitType} onValueChange={v => setUnitForm(f => ({ ...f, unitType: v as UnitType }))}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>{UNIT_TYPE_VALUES.map(v => <SelectItem key={v} value={v}>{t(UNIT_TYPE_KEYS[v])}</SelectItem>)}</SelectContent>
                 </Select>
-              </div>
-              <div>
-                <Label>{t("units.status")} *</Label>
+              </FormField>
+              <FormField label={t("units.status")} required>
                 <Select value={unitForm.currentStatus} onValueChange={v => setUnitForm(f => ({ ...f, currentStatus: v as UnitStatus }))}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>{UNIT_STATUS_VALUES.map(s => <SelectItem key={s} value={s}>{t(UNIT_STATUS_LABEL_KEYS[s])}</SelectItem>)}</SelectContent>
                 </Select>
                 <StatusTransitionAlert validation={unitStatusValidation} />
-              </div>
+              </FormField>
             </div>
-            <div className="grid grid-cols-3 gap-4">
-              <div><Label>{t("units.floor")}</Label><Input type="number" value={unitForm.floor ?? ""} onChange={e => setUnitForm(f => ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></div>
-              <div><Label>{t("propertyDetail.surfaceWithUnit").replace("{unit}", property.measurementSystem === "metric" ? "m²" : "sq ft")}</Label><Input type="number" value={unitForm.surfaceArea ?? ""} onChange={e => setUnitForm(f => ({ ...f, surfaceArea: e.target.value ? Number(e.target.value) : null }))} /></div>
-              <div><Label>{t("units.availableFrom")}</Label><DateInput value={unitForm.availableFrom ?? ""} onChange={value => setUnitForm(f => ({ ...f, availableFrom: value || null }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <FormField label={t("units.floor")}><Input type="number" value={unitForm.floor ?? ""} onChange={e => setUnitForm(f => ({ ...f, floor: e.target.value ? Number(e.target.value) : null }))} /></FormField>
+              <FormField label={<>{t("propertyDetail.surfaceWithUnit").replace("{unit}", property.measurementSystem === "metric" ? "m²" : "sq ft")}</>}><Input type="number" value={unitForm.surfaceArea ?? ""} onChange={e => setUnitForm(f => ({ ...f, surfaceArea: e.target.value ? Number(e.target.value) : null }))} /></FormField>
+              <FormField label={t("units.availableFrom")}><DateInput value={unitForm.availableFrom ?? ""} onChange={value => setUnitForm(f => ({ ...f, availableFrom: value || null }))} /></FormField>
             </div>
-            <div className="grid grid-cols-3 gap-4">
-              <div><Label>{t("units.bedrooms")}</Label><Input type="number" min={0} value={unitForm.bedrooms} onChange={e => setUnitForm(f => ({ ...f, bedrooms: Number(e.target.value) || 0 }))} /></div>
-              <div><Label>{t("units.bathrooms")}</Label><Input type="number" min={0} value={unitForm.bathrooms} onChange={e => setUnitForm(f => ({ ...f, bathrooms: Number(e.target.value) || 0 }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <FormField label={t("units.bedrooms")}><Input type="number" min={0} value={unitForm.bedrooms} onChange={e => setUnitForm(f => ({ ...f, bedrooms: Number(e.target.value) || 0 }))} /></FormField>
+              <FormField label={t("units.bathrooms")}><Input type="number" min={0} value={unitForm.bathrooms} onChange={e => setUnitForm(f => ({ ...f, bathrooms: Number(e.target.value) || 0 }))} /></FormField>
               <div className="flex items-end gap-2 pb-1"><Switch checked={unitForm.furnished} onCheckedChange={v => setUnitForm(f => ({ ...f, furnished: v }))} id="prop-furnished" /><Label htmlFor="prop-furnished">{t("units.furnished")}</Label></div>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div><Label>{t("units.rent")}</Label><Input type="number" min={0} value={unitForm.baseRent ?? ""} onChange={e => setUnitForm(f => ({ ...f, baseRent: e.target.value ? Number(e.target.value) : null }))} /></div>
-              <div><Label>{t("units.charges")}</Label><Input type="number" min={0} value={unitForm.baseCharges ?? ""} onChange={e => setUnitForm(f => ({ ...f, baseCharges: e.target.value ? Number(e.target.value) : null }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("units.rent")}><Input type="number" min={0} value={unitForm.baseRent ?? ""} onChange={e => setUnitForm(f => ({ ...f, baseRent: e.target.value ? Number(e.target.value) : null }))} /></FormField>
+              <FormField label={t("units.charges")}><Input type="number" min={0} value={unitForm.baseCharges ?? ""} onChange={e => setUnitForm(f => ({ ...f, baseCharges: e.target.value ? Number(e.target.value) : null }))} /></FormField>
             </div>
             <div>
               <Label>{t("units.rentTiers")}</Label>
@@ -651,7 +633,7 @@ export default function PropertyDetail() {
                 onChange={(baseRent, rentTiers) => setUnitForm(f => ({ ...f, baseRent, rentTiers }))}
               />
             </div>
-            <div><Label>{t("units.notes")}</Label><Textarea value={unitForm.notes} onChange={e => setUnitForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            <FormField label={t("units.notes")}><Textarea value={unitForm.notes} onChange={e => setUnitForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setSheetOpen(false)}>{t("action.cancel")}</Button>
@@ -679,45 +661,37 @@ export default function PropertyDetail() {
           </DialogHeader>
           {propertyForm && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <Label>{t("properties.name")} *</Label>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("properties.name")} required>
                   <Input value={propertyForm.name} onChange={e => setPropertyForm(f => f && ({ ...f, name: e.target.value }))} />
-                </div>
-                <div>
-                  <Label>{t("properties.reference")} *</Label>
+                </FormField>
+                <FormField label={t("properties.reference")} required>
                   <Input value={propertyForm.referenceCode} onChange={e => setPropertyForm(f => f && ({ ...f, referenceCode: e.target.value }))} />
-                </div>
+                </FormField>
               </div>
               <div>
                 <Label>{t("properties.owners")}</Label>
                 <PropertyOwnersPicker selectedIds={propertyOwnerIds} onChange={setPropertyOwnerIds} />
               </div>
-              <div>
-                <Label>{t("properties.addressLine1")} *</Label>
+              <FormField label={t("properties.addressLine1")} required>
                 <Input value={propertyForm.address1} onChange={e => setPropertyForm(f => f && ({ ...f, address1: e.target.value }))} />
-              </div>
-              <div>
-                <Label>{t("properties.addressLine2")}</Label>
+              </FormField>
+              <FormField label={t("properties.addressLine2")}>
                 <Input value={propertyForm.address2} onChange={e => setPropertyForm(f => f && ({ ...f, address2: e.target.value }))} />
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <Label>{t("properties.city")} *</Label>
+              </FormField>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("properties.city")} required>
                   <Input value={propertyForm.city} onChange={e => setPropertyForm(f => f && ({ ...f, city: e.target.value }))} />
-                </div>
-                <div>
-                  <Label>{t("properties.postalCode")}</Label>
+                </FormField>
+                <FormField label={t("properties.postalCode")}>
                   <Input value={propertyForm.postalCode} onChange={e => setPropertyForm(f => f && ({ ...f, postalCode: e.target.value }))} />
-                </div>
+                </FormField>
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <Label>{t("properties.region")}</Label>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <FormField label={t("properties.region")}>
                   <Input value={propertyForm.regionOrState} onChange={e => setPropertyForm(f => f && ({ ...f, regionOrState: e.target.value }))} />
-                </div>
-                <div>
-                  <Label>{t("properties.country")} *</Label>
+                </FormField>
+                <FormField label={t("properties.country")} required>
                   <Select value={propertyForm.countryCode} onValueChange={v => setPropertyForm(f => f && ({
                     ...f, countryCode: v,
                     timeZone: !f.timeZone || f.timeZone === defaultBusinessTimeZone(f.countryCode)
@@ -728,10 +702,9 @@ export default function PropertyDetail() {
                       {EUROPEAN_COUNTRIES.map(c => <SelectItem key={c.code} value={c.code}>{c.label}</SelectItem>)}
                     </SelectContent>
                   </Select>
-                </div>
+                </FormField>
               </div>
-              <div>
-                <Label>{t("properties.propertyType")} *</Label>
+              <FormField label={t("properties.propertyType")} required>
                 <Select value={propertyForm.propertyType} onValueChange={v => setPropertyForm(f => f && ({ ...f, propertyType: v as Property["propertyType"] }))}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
@@ -740,8 +713,8 @@ export default function PropertyDetail() {
                     <SelectItem value="mixed-use">{t("properties.mixedUse")}</SelectItem>
                   </SelectContent>
                 </Select>
-              </div>
-              <div className="grid grid-cols-3 gap-4">
+              </FormField>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <Label>{t("properties.currency")} *</Label>
                   <Select value={propertyForm.currencyCode} disabled={currencyLocked} onValueChange={v => setPropertyForm(f => f && ({ ...f, currencyCode: v }))}>
@@ -750,12 +723,10 @@ export default function PropertyDetail() {
                   </Select>
                   {currencyLocked && <p className="mt-1 text-xs text-muted-foreground">{t("properties.currencyLocked")}</p>}
                 </div>
-                <div>
-                  <Label>{t("properties.locale")}</Label>
+                <FormField label={t("properties.locale")}>
                   <Input value={propertyForm.locale} onChange={e => setPropertyForm(f => f && ({ ...f, locale: e.target.value }))} />
-                </div>
-                <div>
-                  <Label>{t("properties.measurement")}</Label>
+                </FormField>
+                <FormField label={t("properties.measurement")}>
                   <Select value={propertyForm.measurementSystem} onValueChange={v => setPropertyForm(f => f && ({ ...f, measurementSystem: v as "metric" | "imperial" }))}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
@@ -763,7 +734,7 @@ export default function PropertyDetail() {
                       <SelectItem value="imperial">{t("properties.imperial")}</SelectItem>
                     </SelectContent>
                   </Select>
-                </div>
+                </FormField>
               </div>
               <div>
                 <Label>{t("properties.timeZone")} *</Label>
@@ -777,13 +748,12 @@ export default function PropertyDetail() {
                 </Select>
                 <p className="mt-1 text-xs text-muted-foreground">{t("properties.timeZoneDesc")}</p>
               </div>
-              <div>
-                <Label>{t("common.description")}</Label>
+              <FormField label={t("common.description")}>
                 <Textarea value={propertyForm.description} onChange={e => setPropertyForm(f => f && ({ ...f, description: e.target.value }))} rows={3} />
-              </div>
+              </FormField>
               <div className="space-y-2 border-t pt-3">
                 <Label className="text-sm font-medium">{t("properties.millieme")}</Label>
-                <div className="grid grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div>
                     <Label className="text-xs">{t("properties.milliemeBase")}</Label>
                     <Select
@@ -826,7 +796,7 @@ export default function PropertyDetail() {
                     {t("properties.ownedSharePreview")
                       .replace("{shares}", String(propertyFormOwnershipPreview.ownedShares))
                       .replace("{base}", String(propertyFormOwnershipPreview.base))
-                      .replace("{percent}", (propertyFormOwnershipPreview.ratio * 100).toFixed(2))}
+                      .replace("{percent}", formatPercent(propertyFormOwnershipPreview.ratio, uiLocale, 2))}
                   </p>
                 )}
               </div>
