@@ -1,3 +1,4 @@
+import { LoadingState } from "@/components/shared/PageState";
 import { Navigate, useLocation } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 
@@ -7,9 +8,7 @@ export function RequireAuth({ children }: { children: React.ReactNode }) {
 
   if (loading) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-muted-foreground text-sm">
-        Loading…
-      </div>
+      <div className="grid min-h-screen place-items-center"><LoadingState /></div>
     );
   }
   if (!user) {

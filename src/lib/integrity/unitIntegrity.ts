@@ -1,9 +1,41 @@
-import { UnitStatus } from "@/types";
+import { isAncillaryUnitType, type Unit, type UnitStatus, type UnitType } from "@/types";
+import { addCalendarDaysISO } from "@/lib/calendarToday";
 import { IntegrityState, ValidationResult, IntegrityBlocker, IntegrityWarning, ok, blocked, allowedWithWarnings } from "./types";
 import { assignmentIsActiveOn } from "@/lib/leaseAssignments";
+import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
+
+/** An assignment covers its end day. A gap can start only at the first
+ * affected day or immediately after another main unit's last day. */
+export function leaseLosingMainUnit(
+  unit: Unit,
+  nextType: UnitType,
+  state: Pick<IntegrityState, "leases" | "leaseUnitAssignments" | "units">,
+) {
+  if (isAncillaryUnitType(unit.unitType) || !isAncillaryUnitType(nextType)) return;
+  const alternatives = new Set(state.units.filter(other =>
+    other.id !== unit.id && other.propertyId === unit.propertyId && !isAncillaryUnitType(other.unitType),
+  ).map(other => other.id));
+  for (const affected of state.leaseUnitAssignments) {
+    if (affected.unitId !== unit.id) continue;
+    const lease = state.leases.find(item => item.id === affected.leaseId);
+    if (!lease || lease.lifecycleStage === "ended" || lease.lifecycleStage === "terminated") continue;
+    const start = affected.startDate > lease.startDate ? affected.startDate : lease.startDate;
+    const end = [affected.endDate, lease.endDate, lease.moveOutActualDate].filter(Boolean).sort()[0];
+    const remaining = state.leaseUnitAssignments.filter(item =>
+      item.leaseId === lease.id && alternatives.has(item.unitId),
+    );
+    const boundaries = [start, ...remaining.flatMap(item =>
+      item.endDate && item.endDate >= start ? [addCalendarDaysISO(item.endDate, 1)] : [],
+    )];
+    if (boundaries.some(day => (!end || day <= end) &&
+      !remaining.some(item => assignmentIsActiveOn(item, day)))) return lease;
+  }
+}
 
 function activeLeasesForUnit(unitId: string, s: IntegrityState) {
-  const today = new Date().toISOString().slice(0, 10);
+  const unit = s.units.find(candidate => candidate.id === unitId);
+  const property = s.properties.find(candidate => candidate.id === unit?.propertyId);
+  const today = propertyBusinessDateISO(property);
   const activeLeaseIds = new Set(
     s.leaseUnitAssignments
       .filter(a => a.unitId === unitId && assignmentIsActiveOn(a, today))
@@ -12,9 +44,12 @@ function activeLeasesForUnit(unitId: string, s: IntegrityState) {
   // Defensive fallback: include legacy lease.unitId so unmigrated data and tests
   // that don't seed assignment rows still resolve correctly.
   s.leases.forEach(l => {
-    if (l.unitId === unitId && l.lifecycleStage === "active") activeLeaseIds.add(l.id);
+    if (l.unitId === unitId && l.lifecycleStage === "active" &&
+        !s.leaseUnitAssignments.some(a => a.leaseId === l.id)) activeLeaseIds.add(l.id);
   });
-  return s.leases.filter(l => activeLeaseIds.has(l.id) && l.lifecycleStage === "active");
+  return s.leases.filter(l => activeLeaseIds.has(l.id) && l.lifecycleStage === "active" &&
+    l.startDate <= today && (!l.endDate || l.endDate >= today) &&
+    (!l.moveOutActualDate || l.moveOutActualDate >= today));
 }
 
 function allLeasesTouchingUnit(unitId: string, s: IntegrityState) {
@@ -87,7 +122,7 @@ export function canChangeUnitStatus(unitId: string, targetStatus: UnitStatus, s:
       }
       break;
 
-    case "archived":
+    case "archived": {
       if (activeLeases.length > 0) {
         blockers.push({ code: "UNIT_ACTIVE_LEASE_EXISTS", message: "Cannot archive a unit with an active lease — vacate first" });
         return { allowed: false, blockers, warnings, overrideAllowed: false, recommendedAction: "Complete the move-out flow before archiving" };
@@ -98,6 +133,7 @@ export function canChangeUnitStatus(unitId: string, targetStatus: UnitStatus, s:
         return { allowed: false, blockers, warnings, overrideAllowed: true, recommendedAction: "Resolve open balances before archiving" };
       }
       break;
+    }
   }
 
   if (blockers.length > 0) return blocked(blockers, warnings);

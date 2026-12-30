@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useUiText } from "@/i18n/UiText";
+import { FormField } from "@/components/shared/FormField";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Briefcase, Trash2, Mail, Copy } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -22,18 +23,24 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { supabase } from "@/integrations/supabase/client";
+import { singleRowMutationError } from "@/lib/repo/mutationAcknowledgement";
+import type { Tables } from "@/integrations/supabase/types";
 import { usePortfolio } from "@/context/PortfolioContext";
+import { useSettings } from "@/context/SettingsContext";
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/hooks/use-toast";
+import { formatDate } from "@/lib/formatters";
 import { isValidEmail } from "@/lib/validation";
+import { readCreatePortfolioUserError } from "@/lib/createPortfolioUserError";
 
 type Role = "owner" | "admin" | "editor" | "viewer";
+type MemberRow = Pick<Tables<"portfolio_members">, "id" | "user_id" | "role" | "joined_at"> & { email?: string | null };
 
 export default function PortfolioSettings() {
+  const t = useUiText();
   const { currentPortfolio, currentPortfolioId, refresh } = usePortfolio();
   const { user } = useAuth();
   const { toast } = useToast();
-  const navigate = useNavigate();
 
   const callerRole = currentPortfolio?.role as Role | undefined;
   const isOwner = callerRole === "owner";
@@ -42,27 +49,27 @@ export default function PortfolioSettings() {
   const [name, setName] = useState("");
   const [currency, setCurrency] = useState("EUR");
   const [locale, setLocale] = useState("en");
-  const [members, setMembers] = useState<any[]>([]);
-  const [invites, setInvites] = useState<any[]>([]);
+  const [members, setMembers] = useState<MemberRow[]>([]);
+  const [loadedPortfolioId, setLoadedPortfolioId] = useState<string | null>(null);
+  const [memberLoadError, setMemberLoadError] = useState(false);
+  const memberLoadGeneration = useRef(0);
+  const [invites, setInvites] = useState<Tables<"portfolio_invitations">[]>([]);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<Role>("editor");
   const [busy, setBusy] = useState(false);
 
-  // Add-member form
+  // Existing-account membership form
   const [newEmail, setNewEmail] = useState("");
-  const [newFirst, setNewFirst] = useState("");
-  const [newLast, setNewLast] = useState("");
-  const [newPassword, setNewPassword] = useState("");
   const [newRole, setNewRole] = useState<Role>("editor");
   const [addBusy, setAddBusy] = useState(false);
   const inviteEmailValid = inviteEmail.trim().length > 0 && isValidEmail(inviteEmail);
   const newEmailValid = newEmail.trim().length > 0 && isValidEmail(newEmail);
-  const canAddMember = newEmailValid && newPassword.length >= 8 && !addBusy;
+  const canAddMember = newEmailValid && !addBusy && !memberLoadError && !!currentPortfolioId && loadedPortfolioId === currentPortfolioId;
+  const visibleMembers = loadedPortfolioId === currentPortfolioId ? members : [];
+  const currentMemberLoadError = loadedPortfolioId === currentPortfolioId && memberLoadError;
 
   // Delete portfolio
-  const [deleteConfirm, setDeleteConfirm] = useState("");
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   useEffect(() => {
     if (!currentPortfolio) return;
@@ -71,75 +78,92 @@ export default function PortfolioSettings() {
     setLocale(currentPortfolio.default_locale);
   }, [currentPortfolio]);
 
-  const loadMembers = async () => {
+  const loadMembers = useCallback(async () => {
     if (!currentPortfolioId) return;
-    const { data } = await supabase
-      .from("portfolio_members")
-      .select("id, user_id, role, joined_at")
-      .eq("portfolio_id", currentPortfolioId);
+    const generation = ++memberLoadGeneration.current;
+    setLoadedPortfolioId(null);
+    setMembers([]);
+    setInvites([]);
+    setMemberLoadError(false);
+    const { data, error } = canManage
+      ? await supabase.rpc("list_portfolio_members_for_management", { _portfolio_id: currentPortfolioId })
+      : await supabase
+          .from("portfolio_members")
+          .select("id, user_id, role, joined_at")
+          .eq("portfolio_id", currentPortfolioId);
+    if (generation !== memberLoadGeneration.current) return;
+    setMemberLoadError(!!error);
     setMembers(data ?? []);
+    setLoadedPortfolioId(currentPortfolioId);
     const { data: invs } = await supabase
       .from("portfolio_invitations")
       .select("*")
       .eq("portfolio_id", currentPortfolioId)
       .is("accepted_at", null)
       .order("created_at", { ascending: false });
+    if (generation !== memberLoadGeneration.current) return;
     setInvites(invs ?? []);
-  };
+  }, [canManage, currentPortfolioId]);
 
-  useEffect(() => { loadMembers(); }, [currentPortfolioId]);
+  useEffect(() => { void loadMembers(); }, [loadMembers]);
 
-  if (!currentPortfolio) return <div className="text-sm text-muted-foreground">No portfolio selected.</div>;
+  if (!currentPortfolio) return <div className="text-sm text-muted-foreground">{t("portfolioPage.none")}</div>;
 
   const saveGeneral = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from("portfolios")
       .update({ name, default_currency: currency, default_locale: locale })
-      .eq("id", currentPortfolio.id);
+      .eq("id", currentPortfolio.id)
+      .select("id");
     setBusy(false);
-    if (error) toast({ title: "Could not save", description: error.message, variant: "destructive" });
-    else { toast({ title: "Portfolio updated" }); refresh(); }
+    const failure = singleRowMutationError(error, data, t("portfolioPage.update"));
+    if (failure) toast({ title: t("portfolioPage.saveError"), description: failure, variant: "destructive" });
+    else { toast({ title: t("portfolioPage.updated") }); refresh(); }
   };
 
   const sendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !currentPortfolioId) return;
     if (!inviteEmailValid) {
-      toast({ title: "Invalid email", description: "Enter a valid email address before creating an invitation.", variant: "destructive" });
+      toast({ title: t("portfolioPage.invalidEmail"), description: t("portfolioPage.inviteEmail"), variant: "destructive" });
       return;
     }
     setBusy(true);
-    const { error } = await supabase.from("portfolio_invitations").insert({
+    const { data, error } = await supabase.from("portfolio_invitations").insert({
       portfolio_id: currentPortfolioId,
       email: inviteEmail,
       role: inviteRole,
       invited_by: user.id,
-    });
+    }).select("id");
     setBusy(false);
-    if (error) { toast({ title: "Failed", description: error.message, variant: "destructive" }); return; }
-    toast({ title: "Invitation created", description: "Copy the link from the list and share it with them." });
+    const failure = singleRowMutationError(error, data, t("portfolioPage.createInvite"));
+    if (failure) { toast({ title: t("portfolioPage.failed"), description: failure, variant: "destructive" }); return; }
+    toast({ title: t("portfolioPage.created"), description: t("portfolioPage.share") });
     setInviteEmail("");
     loadMembers();
   };
 
   const revokeInvite = async (id: string) => {
-    const { error } = await supabase.from("portfolio_invitations").delete().eq("id", id);
-    if (error) { toast({ title: "Failed", description: error.message, variant: "destructive" }); return; }
+    const { data, error } = await supabase.from("portfolio_invitations").delete().eq("id", id).select("id");
+    const failure = singleRowMutationError(error, data, t("portfolioPage.revoke"));
+    if (failure) { toast({ title: t("portfolioPage.failed"), description: failure, variant: "destructive" }); return; }
     loadMembers();
   };
 
   const removeMember = async (id: string, userId: string) => {
-    if (userId === user?.id) { toast({ title: "Use 'Leave' from your profile.", variant: "destructive" }); return; }
-    const { error } = await supabase.from("portfolio_members").delete().eq("id", id);
-    if (error) { toast({ title: "Failed", description: error.message, variant: "destructive" }); return; }
+    if (userId === user?.id) { toast({ title: t("portfolioPage.leave"), variant: "destructive" }); return; }
+    const { data, error } = await supabase.from("portfolio_members").delete().eq("id", id).select("id");
+    const failure = singleRowMutationError(error, data, t("portfolioPage.remove"));
+    if (failure) { toast({ title: t("portfolioPage.failed"), description: failure, variant: "destructive" }); return; }
     loadMembers();
   };
 
   const changeRole = async (id: string, role: Role) => {
-    const { error } = await supabase.from("portfolio_members").update({ role }).eq("id", id);
-    if (error) { toast({ title: "Failed", description: error.message, variant: "destructive" }); return; }
+    const { data, error } = await supabase.from("portfolio_members").update({ role }).eq("id", id).select("id");
+    const failure = singleRowMutationError(error, data, t("portfolioPage.roleChange"));
+    if (failure) { toast({ title: t("portfolioPage.failed"), description: failure, variant: "destructive" }); return; }
     loadMembers();
   };
 
@@ -147,11 +171,7 @@ export default function PortfolioSettings() {
     e.preventDefault();
     if (!currentPortfolioId) return;
     if (!newEmailValid) {
-      toast({ title: "Invalid email", description: "Enter a valid email address before adding a member.", variant: "destructive" });
-      return;
-    }
-    if (newPassword.length < 8) {
-      toast({ title: "Password too short", description: "Member passwords must be at least 8 characters.", variant: "destructive" });
+      toast({ title: t("portfolioPage.invalidEmail"), description: t("portfolioPage.addEmail"), variant: "destructive" });
       return;
     }
     setAddBusy(true);
@@ -159,74 +179,54 @@ export default function PortfolioSettings() {
       body: {
         portfolio_id: currentPortfolioId,
         email: newEmail,
-        password: newPassword,
         role: newRole,
-        first_name: newFirst || null,
-        last_name: newLast || null,
       },
     });
-    setAddBusy(false);
     if (error) {
-      toast({ title: "Could not add member", description: error.message, variant: "destructive" });
+      const message = await readCreatePortfolioUserError(error);
+      setAddBusy(false);
+      toast({ title: t("portfolioPage.addError"), description: message, variant: "destructive" });
       return;
     }
-    const resp = data as { created?: boolean; email?: string };
+    setAddBusy(false);
+    const resp = data as { email?: string };
     toast({
-      title: resp?.created ? "User created & added" : "Existing user added",
-      description: resp?.created
-        ? `Share the password with ${resp.email}. They can sign in immediately.`
-        : `${resp?.email} now has access to this portfolio.`,
+      title: t("portfolioPage.added"),
+      description: t("portfolioPage.accessGranted").replace("{email}", resp?.email ?? newEmail),
     });
-    setNewEmail(""); setNewFirst(""); setNewLast(""); setNewPassword(""); setNewRole("editor");
+    setNewEmail(""); setNewRole("editor");
     loadMembers();
   };
 
   const copyInviteLink = (token: string) => {
     const url = `${window.location.origin}/accept-invite/${token}`;
     navigator.clipboard.writeText(url);
-    toast({ title: "Link copied" });
-  };
-
-  const deletePortfolio = async () => {
-    if (!currentPortfolio) return;
-    setDeleteBusy(true);
-    const { error } = await supabase.from("portfolios").delete().eq("id", currentPortfolio.id);
-    setDeleteBusy(false);
-    if (error) {
-      toast({ title: "Could not delete portfolio", description: error.message, variant: "destructive" });
-      return;
-    }
-    toast({ title: "Portfolio deleted" });
-    setDeleteOpen(false);
-    setDeleteConfirm("");
-    await refresh();
-    navigate("/");
+    toast({ title: t("portfolioPage.copied") });
   };
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="page-shell">
       <div className="flex items-center gap-3">
         <Briefcase className="h-6 w-6 text-muted-foreground" />
-        <h1 className="text-2xl font-bold">Portfolio settings</h1>
+        <h1 className="page-title">{t("portfolioPage.title")}</h1>
       </div>
       <Separator />
 
       <Tabs defaultValue="general">
         <TabsList>
-          <TabsTrigger value="general">General</TabsTrigger>
-          <TabsTrigger value="members">Members</TabsTrigger>
-          <TabsTrigger value="invitations">Invitations</TabsTrigger>
+          <TabsTrigger value="general">{t("portfolioPage.general")}</TabsTrigger>
+          <TabsTrigger value="members">{t("portfolioPage.members")}</TabsTrigger>
+          <TabsTrigger value="invitations">{t("portfolioPage.invitations")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="general" className="mt-4">
           <Card>
-            <CardHeader><CardTitle>General</CardTitle></CardHeader>
+            <CardHeader><CardTitle>{t("portfolioPage.general")}</CardTitle></CardHeader>
             <CardContent>
               <form onSubmit={saveGeneral} className="space-y-4">
-                <div className="space-y-2"><Label htmlFor="pn">Name</Label><Input id="pn" value={name} onChange={(e) => setName(e.target.value)} disabled={!canManage} /></div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-2">
-                    <Label>Default currency</Label>
+                <FormField htmlFor="pn" label={t("common.name")}><Input id="pn" value={name} onChange={(e) => setName(e.target.value)} disabled={!canManage} /></FormField>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <FormField label={t("portfolioPage.currency")}>
                     <Select value={currency} onValueChange={setCurrency} disabled={!canManage}>
                       <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
@@ -236,9 +236,8 @@ export default function PortfolioSettings() {
                         <SelectItem value="CHF">CHF</SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
-                  <div className="space-y-2">
-                    <Label>Default language</Label>
+                  </FormField>
+                  <FormField label={t("portfolioPage.language")}>
                     <Select value={locale} onValueChange={setLocale} disabled={!canManage}>
                       <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
@@ -246,9 +245,9 @@ export default function PortfolioSettings() {
                         <SelectItem value="fr">Français</SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
+                  </FormField>
                 </div>
-                <Button type="submit" disabled={busy || !canManage}>Save</Button>
+                <Button type="submit" disabled={busy || !canManage}>{t("action.save")}</Button>
               </form>
             </CardContent>
           </Card>
@@ -256,45 +255,19 @@ export default function PortfolioSettings() {
           {isOwner && (
             <Card className="mt-4 border-destructive/40">
               <CardHeader>
-                <CardTitle className="text-destructive">Danger zone</CardTitle>
-                <CardDescription>
-                  Permanently delete this portfolio and all of its data (properties, units, leases, tenants, payments, etc.). This action cannot be undone.
-                </CardDescription>
+                <CardTitle className="text-destructive">{t("portfolioPage.danger")}</CardTitle>
               </CardHeader>
               <CardContent>
-                <AlertDialog open={deleteOpen} onOpenChange={(o) => { setDeleteOpen(o); if (!o) setDeleteConfirm(""); }}>
+                <AlertDialog open={deleteTarget === currentPortfolio.id} onOpenChange={open => setDeleteTarget(open ? currentPortfolio.id : null)}>
                   <AlertDialogTrigger asChild>
                     <Button variant="destructive">
                       <Trash2 className="h-4 w-4 mr-2" />
-                      Delete portfolio
+                      {t("portfolioPage.delete")}
                     </Button>
                   </AlertDialogTrigger>
-                  <AlertDialogContent>
-                    <AlertDialogHeader>
-                      <AlertDialogTitle>Delete this portfolio?</AlertDialogTitle>
-                      <AlertDialogDescription>
-                        This will permanently delete <strong>{currentPortfolio.name}</strong> and every record it contains. This cannot be undone.
-                        <br /><br />
-                        To confirm, type the portfolio name below:
-                        <span className="block font-mono mt-1">{currentPortfolio.name}</span>
-                      </AlertDialogDescription>
-                    </AlertDialogHeader>
-                    <Input
-                      value={deleteConfirm}
-                      onChange={(e) => setDeleteConfirm(e.target.value)}
-                      placeholder="Type portfolio name to confirm"
-                    />
-                    <AlertDialogFooter>
-                      <AlertDialogCancel disabled={deleteBusy}>Cancel</AlertDialogCancel>
-                      <AlertDialogAction
-                        disabled={deleteBusy || deleteConfirm !== currentPortfolio.name}
-                        onClick={(e) => { e.preventDefault(); deletePortfolio(); }}
-                        className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                      >
-                        {deleteBusy ? "Deleting…" : "Delete portfolio"}
-                      </AlertDialogAction>
-                    </AlertDialogFooter>
-                  </AlertDialogContent>
+                  {deleteTarget === currentPortfolio.id && <PortfolioDeletion
+                    key={currentPortfolio.id} id={currentPortfolio.id} name={currentPortfolio.name}
+                  />}
                 </AlertDialog>
               </CardContent>
             </Card>
@@ -303,36 +276,42 @@ export default function PortfolioSettings() {
 
         <TabsContent value="members" className="mt-4">
           <Card>
-            <CardHeader><CardTitle>Members</CardTitle></CardHeader>
+            <CardHeader><CardTitle>{t("portfolioPage.members")}</CardTitle></CardHeader>
             <CardContent className="space-y-2">
               <div className="text-xs text-muted-foreground border rounded-md p-3 mb-2 leading-relaxed">
-                <strong>Owner</strong> — full control, including deleting the portfolio and managing other owners.{" "}
-                <strong>Admin</strong> — manage settings, members, and all data, but cannot delete the portfolio or touch owners.{" "}
-                <strong>Editor</strong> — edit business data.{" "}
-                <strong>Viewer</strong> — read-only.
+                <strong>{t("profile.role.owner")}</strong> {t("portfolioPage.ownerHelp")}{" "}
+                <strong>{t("profile.role.admin")}</strong> {t("portfolioPage.adminHelp")}{" "}
+                <strong>{t("profile.role.editor")}</strong> {t("portfolioPage.editorHelp")}{" "}
+                <strong>{t("profile.role.viewer")}</strong> {t("portfolioPage.viewerHelp")}
               </div>
-              {members.map((m) => (
-                <div key={m.id} className="flex items-center justify-between border rounded-md px-3 py-2">
+              {currentMemberLoadError && (
+                <div role="alert" className="flex items-center justify-between gap-3 text-sm text-destructive">
+                  <span>{t("portfolioPage.unavailable")}</span>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void loadMembers()}>{t("common.retry")}</Button>
+                </div>
+              )}
+              {visibleMembers.map((m) => (
+                <div key={m.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-sm truncate">{m.user_id === user?.id ? (user?.email ?? "You") : "Portfolio member"}</span>
-                    {m.user_id === user?.id && <Badge variant="outline">You</Badge>}
+                    <span className="text-sm truncate">{(canManage ? m.email : null) ?? (m.user_id === user?.id ? (user?.email ?? t("portfolioPage.you")) : t("portfolioPage.member"))}</span>
+                    {m.user_id === user?.id && <Badge variant="outline">{t("portfolioPage.you")}</Badge>}
                   </div>
                   <div className="flex items-center gap-2">
                     {canManage && m.user_id !== user?.id && !(m.role === "owner" && !isOwner) ? (
                       <Select value={m.role} onValueChange={(v) => changeRole(m.id, v as Role)}>
-                        <SelectTrigger className="h-8 w-28"><SelectValue /></SelectTrigger>
+                        <SelectTrigger aria-label={t("portfolioPage.role")}><SelectValue /></SelectTrigger>
                         <SelectContent>
-                          {isOwner && <SelectItem value="owner">Owner</SelectItem>}
-                          <SelectItem value="admin">Admin</SelectItem>
-                          <SelectItem value="editor">Editor</SelectItem>
-                          <SelectItem value="viewer">Viewer</SelectItem>
+                          {isOwner && <SelectItem value="owner">{t("profile.role.owner")}</SelectItem>}
+                          <SelectItem value="admin">{t("profile.role.admin")}</SelectItem>
+                          <SelectItem value="editor">{t("profile.role.editor")}</SelectItem>
+                          <SelectItem value="viewer">{t("profile.role.viewer")}</SelectItem>
                         </SelectContent>
                       </Select>
                     ) : (
-                      <Badge variant="secondary" className="capitalize">{m.role}</Badge>
+                      <Badge variant="secondary" className="capitalize">{t(`profile.role.${m.role}`)}</Badge>
                     )}
                     {canManage && m.user_id !== user?.id && !(m.role === "owner" && !isOwner) && (
-                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => removeMember(m.id, m.user_id)}>
+                      <Button size="icon" variant="ghost" aria-label={t("portfolioPage.removeMember")} onClick={() => removeMember(m.id, m.user_id)}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     )}
@@ -345,42 +324,28 @@ export default function PortfolioSettings() {
           {canManage && (
             <Card className="mt-4">
               <CardHeader>
-                <CardTitle>Add a member</CardTitle>
-                <CardDescription>Create a new user with a password and add them to this portfolio. They can sign in immediately with the credentials you set.</CardDescription>
+                <CardTitle>{t("portfolioPage.existing")}</CardTitle>
+                <CardDescription>{t("portfolioPage.existingHelp")}</CardDescription>
               </CardHeader>
               <CardContent>
                 <form onSubmit={addMember} className="space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-2 col-span-2">
-                      <Label htmlFor="ne">Email</Label>
-                      <Input id="ne" type="email" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} aria-invalid={!newEmailValid} />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="nf">First name</Label>
-                      <Input id="nf" value={newFirst} onChange={(e) => setNewFirst(e.target.value)} />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="nl">Last name</Label>
-                      <Input id="nl" value={newLast} onChange={(e) => setNewLast(e.target.value)} />
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="np">Password (min 8 chars)</Label>
-                      <Input id="np" type="password" required minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>Role</Label>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <FormField htmlFor="ne" label={t("profile.emailTitle")} error={!!newEmail && !newEmailValid && t("login.invalid")}>
+                      <Input type="email" required value={newEmail} onChange={(e) => setNewEmail(e.target.value)} />
+                    </FormField>
+                    <FormField label={t("portfolioPage.role")}>
                       <Select value={newRole} onValueChange={(v) => setNewRole(v as Role)}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
-                          {isOwner && <SelectItem value="owner">Owner</SelectItem>}
-                          <SelectItem value="admin">Admin</SelectItem>
-                          <SelectItem value="editor">Editor</SelectItem>
-                          <SelectItem value="viewer">Viewer</SelectItem>
+                          {isOwner && <SelectItem value="owner">{t("profile.role.owner")}</SelectItem>}
+                          <SelectItem value="admin">{t("profile.role.admin")}</SelectItem>
+                          <SelectItem value="editor">{t("profile.role.editor")}</SelectItem>
+                          <SelectItem value="viewer">{t("profile.role.viewer")}</SelectItem>
                         </SelectContent>
                       </Select>
-                    </div>
+                    </FormField>
                   </div>
-                  <Button type="submit" disabled={!canAddMember}>{addBusy ? "Adding…" : "Create & add"}</Button>
+                  <Button type="submit" disabled={!canAddMember}>{addBusy ? t("portfolioPage.adding") : t("portfolioPage.add")}</Button>
                 </form>
               </CardContent>
             </Card>
@@ -390,40 +355,44 @@ export default function PortfolioSettings() {
         <TabsContent value="invitations" className="mt-4 space-y-4">
           {canManage && (
             <Card>
-              <CardHeader><CardTitle>Invite by email</CardTitle><CardDescription>The invitee opens the link and joins your portfolio.</CardDescription></CardHeader>
+              <CardHeader><CardTitle>{t("portfolioPage.inviteTitle")}</CardTitle><CardDescription>{t("portfolioPage.inviteHelp")}</CardDescription></CardHeader>
               <CardContent>
-                <form onSubmit={sendInvite} className="flex gap-2">
-                  <Input type="email" placeholder="email@example.com" value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} aria-invalid={!inviteEmailValid} required />
+                <form onSubmit={sendInvite} className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-start">
+                  <FormField label={t("profile.emailTitle")} error={!!inviteEmail && !inviteEmailValid && t("login.invalid")}>
+                    <Input type="email" placeholder="email@example.com" value={inviteEmail} onChange={(e) => setInviteEmail(e.target.value)} required />
+                  </FormField>
+                  <FormField label={t("portfolioPage.role")}>
                   <Select value={inviteRole} onValueChange={(v) => setInviteRole(v as Role)}>
-                    <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {isOwner && <SelectItem value="owner">Owner</SelectItem>}
-                      <SelectItem value="admin">Admin</SelectItem>
-                      <SelectItem value="editor">Editor</SelectItem>
-                      <SelectItem value="viewer">Viewer</SelectItem>
+                      {isOwner && <SelectItem value="owner">{t("profile.role.owner")}</SelectItem>}
+                      <SelectItem value="admin">{t("profile.role.admin")}</SelectItem>
+                      <SelectItem value="editor">{t("profile.role.editor")}</SelectItem>
+                      <SelectItem value="viewer">{t("profile.role.viewer")}</SelectItem>
                     </SelectContent>
                   </Select>
-                  <Button type="submit" disabled={busy || !inviteEmailValid}><Mail className="h-4 w-4 mr-2" />Invite</Button>
+                  </FormField>
+                  <Button type="submit" className="sm:mt-[calc(1.25rem+var(--field-gap))]" disabled={busy || !inviteEmailValid}><Mail className="h-4 w-4 mr-2" />{t("portfolioPage.invite")}</Button>
                 </form>
               </CardContent>
             </Card>
           )}
           <Card>
-            <CardHeader><CardTitle>Pending invitations</CardTitle></CardHeader>
+            <CardHeader><CardTitle>{t("portfolioPage.pending")}</CardTitle></CardHeader>
             <CardContent className="space-y-2">
-              {invites.length === 0 && <p className="text-sm text-muted-foreground">No pending invitations.</p>}
+              {invites.length === 0 && <p className="text-sm text-muted-foreground">{t("portfolioPage.empty")}</p>}
               {invites.map((i) => (
-                <div key={i.id} className="flex items-center justify-between border rounded-md px-3 py-2">
+                <div key={i.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2">
                   <div className="min-w-0">
                     <div className="text-sm font-medium truncate">{i.email}</div>
                     <div className="text-xs text-muted-foreground">
-                      <span className="capitalize">{i.role}</span> · expires {new Date(i.expires_at).toLocaleDateString()}
+                      <span className="capitalize">{t(`profile.role.${i.role}`)}</span> {t("portfolioPage.expires")} {formatDate(i.expires_at)}
                     </div>
                   </div>
                   <div className="flex gap-2">
-                    <Button size="sm" variant="outline" onClick={() => copyInviteLink(i.token)}><Copy className="h-3.5 w-3.5 mr-1" />Copy link</Button>
+                    <Button size="sm" variant="outline" onClick={() => copyInviteLink(i.token)}><Copy className="h-3.5 w-3.5 mr-1" />{t("portfolioPage.copy")}</Button>
                     {canManage && (
-                      <Button size="icon" variant="ghost" className="h-8 w-8" onClick={() => revokeInvite(i.id)}>
+                      <Button size="icon" variant="ghost" aria-label={t("portfolioPage.cancelInvite")} onClick={() => revokeInvite(i.id)}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     )}
@@ -435,5 +404,97 @@ export default function PortfolioSettings() {
         </TabsContent>
       </Tabs>
     </div>
+  );
+}
+
+type DeletionStatus = "checking" | "ready" | "loan_history" | "cost_history" | "documents" | "deleted" | "failed";
+
+async function requestDeletion(id: string, confirmation: string | null): Promise<DeletionStatus> {
+  try {
+    const { data, error } = await supabase.rpc("portfolio_deletion", { p_portfolio: id, p_confirm_name: confirmation });
+    if (error) return "failed";
+    if (data === "loan_history" || data === "cost_history" || data === "documents") return data;
+    if (confirmation === null && data === "ready") return "ready";
+    if (confirmation !== null && data === "deleted") return "deleted";
+  } catch {
+    // Without a confirmed response the user must reload before retrying.
+  }
+  return "failed";
+}
+
+function PortfolioDeletion({ id, name }: { id: string; name: string }) {
+  const { t, locale } = useSettings();
+  const fr = locale === "fr";
+  const { refresh } = usePortfolio();
+  const { toast } = useToast();
+  const navigate = useNavigate();
+  const [confirmation, setConfirmation] = useState("");
+  const [status, setStatus] = useState<DeletionStatus>("checking");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void requestDeletion(id, null).then(result => {
+      if (!cancelled) setStatus(result);
+    });
+    return () => { cancelled = true; };
+  }, [id]);
+
+  const allowed = status === "ready" && !!name.trim() && confirmation === name && !busy;
+  const remove = async () => {
+    if (!allowed) return;
+    setBusy(true);
+    const result = await requestDeletion(id, confirmation);
+    setBusy(false);
+    setStatus(result);
+    if (result !== "deleted") return;
+    toast({ title: t("portfolioPage.deleted") });
+    navigate("/", { replace: true });
+    // The layout exposes a separate retry if the post-delete refresh fails.
+    await refresh().catch(() => {});
+  };
+
+  const reason = {
+    checking: t("common.loading"),
+    failed: fr ? "Suppression non confirmée. Rechargez le portefeuille." : "Deletion not confirmed. Reload the portfolio.",
+    loan_history: fr ? "Suppression impossible : les emprunts actifs ou remboursés et les paiements d’emprunt doivent être conservés."
+      : "Deletion is blocked to preserve active or repaid loans and loan payment history.",
+    cost_history: fr ? "Suppression impossible : les paiements de dépenses doivent être conservés, même après annulation."
+      : "Deletion is blocked to preserve cost payments, including reversed payments.",
+    documents: fr ? "Des documents de bail ou d’emprunt sont encore stockés. Supprimez-les séparément et attendez la fin du nettoyage."
+      : "Lease or loan documents are still stored. Remove them separately and wait for file cleanup.",
+    deleted: t("portfolioPage.deleted"),
+    ready: null,
+  }[status];
+  return (
+    <AlertDialogContent onEscapeKeyDown={e => { if (busy) e.preventDefault(); }}>
+      <AlertDialogHeader>
+        <AlertDialogTitle>{t("portfolioPage.confirm")}</AlertDialogTitle>
+        <AlertDialogDescription>
+          {status === "ready" ? <>
+            {t("portfolioPage.before")} <strong>{name}</strong> {t("portfolioPage.after")}
+            {" "}{fr ? "Cela inclut les évaluations, les brouillons d’emprunt et les emprunts annulés."
+              : "This includes valuations, loan drafts and cancelled loans."}
+            <br /><br />
+            {t("portfolioPage.typeName")}
+            <span className="block break-words font-mono mt-1">{name}</span>
+          </> : reason ?? t("portfolioPage.deleteError")}
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      {status === "ready" && <Input
+        disabled={busy} value={confirmation} onChange={e => setConfirmation(e.target.value)}
+        aria-label={t("portfolioPage.confirmName")} placeholder={t("portfolioPage.confirmName")}
+      />}
+      <AlertDialogFooter>
+        <AlertDialogCancel disabled={busy}>{t("action.cancel")}</AlertDialogCancel>
+        <AlertDialogAction
+          disabled={!allowed}
+          onClick={e => { e.preventDefault(); void remove(); }}
+          className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+        >
+          {busy ? t("portfolioPage.deleting") : t("portfolioPage.delete")}
+        </AlertDialogAction>
+      </AlertDialogFooter>
+    </AlertDialogContent>
   );
 }

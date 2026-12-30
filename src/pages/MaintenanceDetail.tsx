@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { FormField } from "@/components/shared/FormField";
+import { useEffect, useRef, useState } from "react";
+import { localTodayISO } from "@/lib/calendarToday";
 import { useParams, Link } from "react-router-dom";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
@@ -12,20 +14,53 @@ import { getTenantFullName } from "@/types";
 import { MAINTENANCE_CATEGORY_KEYS, MAINTENANCE_PRIORITY_KEYS, MAINTENANCE_STATUS_KEYS, MaintenanceTicket, MaintenanceStatus, MaintenanceCategory, MaintenancePriority } from "@/types/maintenance";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { Dialog, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
+import { DateInput } from "@/components/shared/DateInput";
 import { useToast } from "@/hooks/use-toast";
 import { detailLinkClass } from "@/lib/detailLinks";
+import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
+import { mirror, TABLES } from "@/lib/repo";
+
+type VersionedTicket = MaintenanceTicket & { updatedAt?: string };
 
 export default function MaintenanceDetail() {
   const { id } = useParams<{ id: string }>();
-  const { tickets, properties, units, tenants, vendors, updateTicket } = useAppData();
+  const { tickets, properties, units, tenants, vendors, retryLoad } = useAppData();
   const { toast } = useToast();
   const { t } = useSettings();
-  const [editOpen, setEditOpen] = useState(false);
+  const writable = usePortfolioWriteAccess();
+  const [editing, setEditing] = useState<VersionedTicket | null>(null);
+  const [saving, setSaving] = useState(false);
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
-  const ticket = tickets.find(x => x.id === id);
+  const ticket: VersionedTicket | undefined = tickets.find(x => x.id === id);
+  const canWrite = writable && !!ticket?.updatedAt;
+  useEffect(() => {
+    // A newly inserted ticket may not have its server-issued version yet.
+    if (writable && ticket && !ticket.updatedAt) retryLoad();
+  }, [writable, ticket, retryLoad]);
+
+  const save = async (original: VersionedTicket, changes: Partial<MaintenanceTicket>, title: string) => {
+    if (!canWrite || saving || !original.updatedAt) return;
+    setSaving(true);
+    try {
+      await mirror.updateReturningAsync(TABLES.tickets, original.id, changes, original.updatedAt);
+      if (!active.current) return;
+      setEditing(null);
+      toast({ title });
+      retryLoad();
+    } catch (err) {
+      toast({ title: t("common.validationError"), description: err instanceof Error ? err.message : "Maintenance ticket could not be saved.", variant: "destructive" });
+    } finally {
+      setSaving(false);
+    }
+  };
   if (!ticket) {
     return (
       <div className="text-center py-12">
@@ -40,37 +75,34 @@ export default function MaintenanceDetail() {
   const tenant = ticket.tenantId ? tenants.find(tn => tn.id === ticket.tenantId) : null;
   const vendor = ticket.assignedVendorId ? vendors.find(v => v.id === ticket.assignedVendorId) : null;
 
-  const quickStatusChange = (status: MaintenanceStatus) => {
-    updateTicket({ ...ticket, status, completedDate: status === "completed" ? new Date().toISOString().split("T")[0] : ticket.completedDate });
-    toast({ title: t("maintenance.statusChangedTo").replace("{status}", t(MAINTENANCE_STATUS_KEYS[status])) });
-  };
+  const quickStatusChange = (status: MaintenanceStatus) => save(
+    ticket, status === "completed" ? { status, completedDate: localTodayISO() } : { status },
+    t("maintenance.statusChangedTo").replace("{status}", t(MAINTENANCE_STATUS_KEYS[status])),
+  );
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/maintenance"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.maintenance")}</Link>
-        </Button>
-        <div className="flex items-start justify-between">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-bold text-foreground">{ticket.title}</h1>
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <h1 className="page-title [overflow-wrap:anywhere]">{ticket.title}</h1>
               <StatusBadge status={ticket.status} />
               <PriorityLabel priority={ticket.priority} />
             </div>
             <p className="text-sm text-muted-foreground mt-1">{t(MAINTENANCE_CATEGORY_KEYS[ticket.category])} · {formatDate(ticket.createdDate, property?.locale)}</p>
           </div>
-          <Button variant="outline" size="sm" onClick={() => setEditOpen(true)}>
+          {canWrite && <Button variant="outline" size="sm" disabled={saving} onClick={() => setEditing(ticket)}>
             <Pencil className="h-3.5 w-3.5 mr-1.5" />{t("action.edit")}
-          </Button>
+          </Button>}
         </div>
       </div>
 
       {/* Quick Actions */}
-      <Card>
+      {canWrite && <Card>
         <CardHeader className="pb-3"><CardTitle className="text-sm font-medium">{t("detail.quickActions")}</CardTitle></CardHeader>
         <CardContent>
-          <div className="flex gap-2 flex-wrap">
+          <fieldset disabled={saving} className="flex gap-2 flex-wrap">
             {ticket.status === "open" && (
               <Button size="sm" variant="outline" onClick={() => quickStatusChange("assigned")}>{t("detail.markAssigned")}</Button>
             )}
@@ -83,9 +115,9 @@ export default function MaintenanceDetail() {
             {ticket.status !== "cancelled" && ticket.status !== "completed" && (
               <Button size="sm" variant="destructive" onClick={() => quickStatusChange("cancelled")}>{t("action.cancel")}</Button>
             )}
-          </div>
+          </fieldset>
         </CardContent>
-      </Card>
+      </Card>}
 
       {/* Context */}
       <Card>
@@ -195,69 +227,78 @@ export default function MaintenanceDetail() {
       </div>
 
       {/* Edit Sheet */}
-      <EditTicketSheet ticket={ticket} open={editOpen} onOpenChange={setEditOpen} />
+      {canWrite && editing?.id === ticket.id && <EditTicketSheet
+        ticket={editing}
+        saving={saving}
+        onSave={changes => save(editing, changes, t("maintenance.toastUpdated"))}
+        onClose={() => { if (!saving) setEditing(null); }}
+      />}
     </div>
   );
 }
 
-function EditTicketSheet({ ticket, open, onOpenChange }: { ticket: MaintenanceTicket; open: boolean; onOpenChange: (v: boolean) => void }) {
-  const { properties, units, tenants, vendors, updateTicket } = useAppData();
-  const { toast } = useToast();
+function EditTicketSheet({ ticket, saving, onSave, onClose }: {
+  ticket: MaintenanceTicket;
+  saving: boolean;
+  onSave: (changes: Partial<MaintenanceTicket>) => void;
+  onClose: () => void;
+}) {
+  const { properties, units, vendors } = useAppData();
   const { t } = useSettings();
-  const { id, ...rest } = ticket;
-  const [form, setForm] = useState(rest);
+  const [form, setForm] = useState(ticket);
 
   const formUnits = units.filter(u => u.propertyId === form.propertyId);
 
   const handleSave = () => {
-    updateTicket({ ...ticket, ...form });
-    toast({ title: t("maintenance.toastUpdated") });
-    onOpenChange(false);
+    const changes = Object.fromEntries(Object.entries(form)
+      .filter(([key, value]) => ticket[key as keyof MaintenanceTicket] !== value));
+    if (Object.keys(changes).length) onSave(changes);
+    else onClose();
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+      <DialogContent>
         <DialogHeader><DialogTitle>{t("maintenance.edit")}</DialogTitle></DialogHeader>
-        <div className="space-y-4 mt-6">
-          <div><Label>{t("maintenance.titleField")}</Label><Input value={form.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} /></div>
-          <div><Label>{t("common.description")}</Label><Textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} /></div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.property")}</Label>
+        <fieldset disabled={saving} className="space-y-4 mt-6">
+          <FormField label={t("maintenance.titleField")}><Input value={form.title} onChange={e => setForm(f => ({ ...f, title: e.target.value }))} /></FormField>
+          <FormField label={t("common.description")}><Textarea value={form.description} onChange={e => setForm(f => ({ ...f, description: e.target.value }))} rows={3} /></FormField>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.property")}>
               <Select value={form.propertyId} onValueChange={v => setForm(f => ({ ...f, propertyId: v, unitId: "" }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{properties.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("maintenance.unit")}</Label>
+            </FormField>
+            <FormField label={t("maintenance.unit")}>
               <Select value={form.unitId} onValueChange={v => setForm(f => ({ ...f, unitId: v }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{formUnits.map(u => <SelectItem key={u.id} value={u.id}>{u.unitCode}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.category")}</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.category")}>
               <Select value={form.category} onValueChange={v => setForm(f => ({ ...f, category: v as MaintenanceCategory }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_CATEGORY_KEYS) as MaintenanceCategory[]).map(k => <SelectItem key={k} value={k}>{t(MAINTENANCE_CATEGORY_KEYS[k])}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("maintenance.priority")}</Label>
+            </FormField>
+            <FormField label={t("maintenance.priority")}>
               <Select value={form.priority} onValueChange={v => setForm(f => ({ ...f, priority: v as MaintenancePriority }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_PRIORITY_KEYS) as MaintenancePriority[]).map(k => <SelectItem key={k} value={k}>{t(MAINTENANCE_PRIORITY_KEYS[k])}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.status")}</Label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.status")}>
               <Select value={form.status} onValueChange={v => setForm(f => ({ ...f, status: v as MaintenanceStatus }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>{(Object.keys(MAINTENANCE_STATUS_KEYS) as MaintenanceStatus[]).map(k => <SelectItem key={k} value={k}>{t(MAINTENANCE_STATUS_KEYS[k])}</SelectItem>)}</SelectContent>
               </Select>
-            </div>
-            <div><Label>{t("maintenance.vendor")}</Label>
+            </FormField>
+            <FormField label={t("maintenance.vendor")}>
               <Select value={form.assignedVendorId ?? "none"} onValueChange={v => setForm(f => ({ ...f, assignedVendorId: v === "none" ? null : v }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -265,17 +306,17 @@ function EditTicketSheet({ ticket, open, onOpenChange }: { ticket: MaintenanceTi
                   {vendors.filter(v => v.status === "active").map(v => <SelectItem key={v.id} value={v.id}>{v.vendorName}</SelectItem>)}
                 </SelectContent>
               </Select>
-            </div>
+            </FormField>
           </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div><Label>{t("maintenance.scheduledDate")}</Label><Input type="date" value={form.scheduledDate ?? ""} onChange={e => setForm(f => ({ ...f, scheduledDate: e.target.value || null }))} /></div>
-            <div><Label>{t("maintenance.completedDate")}</Label><Input type="date" value={form.completedDate ?? ""} onChange={e => setForm(f => ({ ...f, completedDate: e.target.value || null }))} /></div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <FormField label={t("maintenance.scheduledDate")}><DateInput value={form.scheduledDate ?? ""} onChange={value => setForm(f => ({ ...f, scheduledDate: value || null }))} /></FormField>
+            <FormField label={t("maintenance.completedDate")}><DateInput value={form.completedDate ?? ""} onChange={value => setForm(f => ({ ...f, completedDate: value || null }))} /></FormField>
           </div>
-          <div><Label>{t("maintenance.internalNotes")}</Label><Textarea value={form.internalNotes} onChange={e => setForm(f => ({ ...f, internalNotes: e.target.value }))} rows={3} /></div>
-        </div>
+          <FormField label={t("maintenance.internalNotes")}><Textarea value={form.internalNotes} onChange={e => setForm(f => ({ ...f, internalNotes: e.target.value }))} rows={3} /></FormField>
+        </fieldset>
         <DialogFooter className="mt-6">
-          <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>
-          <Button onClick={handleSave}>{t("action.save")}</Button>
+          <Button variant="outline" disabled={saving} onClick={onClose}>{t("action.cancel")}</Button>
+          <Button disabled={saving} onClick={handleSave}>{t("action.save")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

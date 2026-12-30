@@ -25,7 +25,7 @@ export function LeaseBanner({
     tone === "destructive"
       ? "border-destructive/50 bg-destructive/10 text-destructive"
       : tone === "warning"
-      ? "border-warning/50 bg-warning/10 text-warning"
+      ? "border-warning/50 bg-warning/10 text-warning-ink"
       : "border-border bg-muted/40 text-foreground";
   return (
     <div

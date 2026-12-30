@@ -31,13 +31,10 @@ export default function VendorDetail() {
   const completedTickets = vendorTickets.filter(t => t.status === "completed");
 
   return (
-    <div className="space-y-6">
+    <div className="page-shell record-detail">
       <div>
-        <Button variant="ghost" size="sm" asChild className="mb-2">
-          <Link to="/vendors"><ArrowLeft className="h-4 w-4 mr-1" />{t("nav.vendors")}</Link>
-        </Button>
-        <div className="flex items-center gap-3">
-          <h1 className="text-2xl font-bold text-foreground">{vendor.vendorName}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h1 className="page-title [overflow-wrap:anywhere]">{vendor.vendorName}</h1>
           <StatusBadge status={vendor.status} />
         </div>
         <p className="text-sm text-muted-foreground mt-1">{vendor.tradeCategory}</p>

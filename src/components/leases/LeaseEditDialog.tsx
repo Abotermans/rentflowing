@@ -1,63 +1,38 @@
-import { useState, useMemo, useEffect } from "react";
+import { FormField } from "@/components/shared/FormField";
+import { LeaseUnitFields, type UnitRow } from "./LeaseUnitFields";
+import { useState, useMemo, useEffect, useCallback } from "react";
+import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
 import { useAppData } from "@/context/AppContext";
 import { Button } from "@/components/ui/button";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
-import { AlertTriangle, Plus, X as XIcon, Trash2 } from "lucide-react";
+import { AlertTriangle, Plus, Trash2 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
-} from "@/components/ui/dialog";
+  Dialog, DialogHeader, DialogTitle, } from "@/components/ui/dialog";
+import { FormDialogContent as DialogContent, FormDialogFooter as DialogFooter } from "@/components/shared/FormDialog";
 import { useToast } from "@/hooks/use-toast";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { Lease, LifecycleStage, RentFormula, getTenantFullName, isAncillaryUnitType } from "@/types";
+import { Lease, RentFormula, getTenantFullName, isAncillaryUnitType } from "@/types";
 import { useSettings } from "@/context/SettingsContext";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
-import { canChangeLeaseStatus } from "@/lib/integrity/leaseIntegrity";
 import { validateLeaseUnits, type DraftAssignment } from "@/lib/integrity/leaseUnitAssignmentIntegrity";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { StatusTransitionAlert } from "@/components/shared/StatusTransitionAlert";
-import { OverrideConfirmDialog } from "@/components/shared/OverrideConfirmDialog";
-import { useOverrideHistory } from "@/context/OverrideContext";
-import { logLeaseStatusChange } from "@/hooks/useLeaseStatusHistory";
-import type { ValidationResult } from "@/lib/integrity/types";
+import { DateInput } from "@/components/shared/DateInput";
+import { Switch } from "@/components/ui/switch";
 import { getAllRentTiers, getMonthlyRentForMonths } from "@/lib/rentTiers";
-import { formatCurrency as fmtCurrency, getCurrencySymbol } from "@/lib/formatters";
+import { getCurrencySymbol } from "@/lib/formatters";
 import { parseNoticeText, serializeNotice, type NoticeUnit } from "@/lib/noticePeriod";
 import { validateDateOrder } from "@/lib/dateValidation";
+import { leaseDepositInput, leaseTenantFields } from "@/lib/leaseInputs";
 
 type LeaseFormData = Omit<Lease, "id" | "createdAt" | "updatedAt">;
 
-const LEASE_STAGES: { value: LifecycleStage; label: string }[] = [
-  { value: "draft", label: "Draft" },
-  { value: "pending-signature", label: "Pending Signature" },
-  { value: "signed", label: "Signed" },
-  { value: "active", label: "Active" },
-  { value: "ended", label: "Ended" },
-  { value: "terminated", label: "Terminated" },
-];
-
-const ALLOWED_TRANSITIONS: Record<LifecycleStage, LifecycleStage[]> = {
-  draft: ["draft", "pending-signature"],
-  "pending-signature": ["pending-signature", "draft", "signed"],
-  signed: ["signed", "active", "terminated"],
-  active: ["active", "ended", "terminated"],
-  ended: ["ended", "terminated"],
-  terminated: ["terminated"],
-};
-
-type UnitRow = {
-  unitId: string;
-  rentShare: number;
-  chargesShare: number;
-  startDate: string;
-  endDate: string | null;
-};
 
 export interface LeaseEditDialogProps {
   lease: Lease;
@@ -70,30 +45,30 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
   const {
     units, properties, tenants,
     getLeaseAssignments,
-    updateLease, setLeaseUnits,
+    updateLeaseWithAssignmentsPersisted,
   } = useAppData();
   const { toast } = useToast();
   const { t } = useSettings();
   const integrityState = useIntegrityState();
-  const { addOverride } = useOverrideHistory();
-  const isMainRow = (row: Pick<UnitRow, "unitId">) => {
+  const isMainRow = useCallback((row: Pick<UnitRow, "unitId">) => {
     const unit = units.find(u => u.id === row.unitId);
     return !!unit && !isAncillaryUnitType(unit.unitType);
-  };
-
+  }, [units]);
   const [form, setForm] = useState<LeaseFormData>(() => {
     const { id, createdAt, updatedAt, ...rest } = lease;
     return rest;
   });
   const [unitRows, setUnitRows] = useState<UnitRow[]>([]);
-  const [overrideDialogOpen, setOverrideDialogOpen] = useState(false);
-  const [pendingOverrideValidation, setPendingOverrideValidation] = useState<ValidationResult | null>(null);
+  const [depositText, setDepositText] = useState("");
+  const deposit = leaseDepositInput(depositText);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (open) {
       const { id, createdAt, updatedAt, ...rest } = lease;
       setForm(rest);
-      const today = new Date().toISOString().slice(0, 10);
+      setDepositText(String(lease.depositOrGuaranteeAmount ?? ""));
+      const today = propertyBusinessDateISO(properties.find(property => property.id === lease.propertyId));
       const all = getLeaseAssignments(lease.id)
         .filter(a => !a.endDate || a.endDate >= today)
         .sort((a, b) => Number(isMainRow(b)) - Number(isMainRow(a)));
@@ -103,7 +78,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
           rentShare: a.rentShare ?? 0,
           chargesShare: a.chargesShare ?? 0,
           startDate: a.startDate ?? lease.startDate ?? "",
-          endDate: a.endDate ?? lease.endDate ?? null,
+          endDate: a.endDate || lease.endDate || null,
         };
       });
       if (!rows.some(isMainRow) && lease.unitId) {
@@ -112,12 +87,12 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
           rentShare: lease.monthlyRent,
           chargesShare: lease.monthlyCharges,
           startDate: lease.startDate ?? "",
-          endDate: lease.endDate ?? null,
+          endDate: lease.endDate || null,
         });
       }
       setUnitRows(rows);
     }
-  }, [open, lease.id, getLeaseAssignments, units]);
+  }, [open, lease, properties, getLeaseAssignments, isMainRow]);
 
   const formUnits = units.filter(u => u.propertyId === form.propertyId);
   const selectedProperty = useMemo(
@@ -177,19 +152,9 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
       { monthlyRent: totalRent, monthlyCharges: totalCharges },
       integrityState,
     ).blockers
-      .filter(b => b.code === "LUA_UNIT_OVERLAP")
+      .filter(b => b.code === "LUA_UNIT_OVERLAP" || b.code === "LUA_BILLING_WINDOW_MISMATCH")
       .map(b => b.message);
   }, [lease.id, form.propertyId, unitRows, totalRent, totalCharges, integrityState]);
-
-  const availableStatuses = useMemo(() => {
-    const allowed = ALLOWED_TRANSITIONS[lease.lifecycleStage] || [lease.lifecycleStage];
-    return LEASE_STAGES.filter(s => allowed.includes(s.value));
-  }, [lease.lifecycleStage]);
-
-  const statusValidation = useMemo(() => {
-    if (form.lifecycleStage === lease.lifecycleStage) return null;
-    return canChangeLeaseStatus(lease.id, form.lifecycleStage, integrityState);
-  }, [form.lifecycleStage, lease.id, lease.lifecycleStage, integrityState]);
 
   const addUnitRow = () => {
     setUnitRows(prev => {
@@ -228,17 +193,10 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
     }));
   };
 
-  const executeLeaseSave = () => {
-    const persistAssignments = (leaseId: string) => {
-      const draft = unitRows.map(r => ({
-        unitId: r.unitId,
-        rentShare: r.rentShare,
-        chargesShare: form.pricingMode === "all-inclusive" ? 0 : r.chargesShare,
-        startDate: r.startDate,
-        endDate: r.endDate,
-      }));
-      setLeaseUnits(leaseId, form.propertyId, draft);
-    };
+  const executeLeaseSave = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
     const primaryRow = unitRows.find(isMainRow);
     const computedTotalRent = unitRows.reduce((s, r) => s + (r.rentShare ?? 0), 0);
     const computedTotalCharges = unitRows.reduce((s, r) => s + (r.chargesShare ?? 0), 0);
@@ -251,8 +209,8 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
       ...form,
       startDate: derivedStart,
       endDate: derivedEnd,
-      tenantIds: [form.primaryTenantId, ...form.coTenantIds].filter(Boolean),
-      billingTenantId: form.billingTenantId || form.primaryTenantId,
+      ...leaseTenantFields(form),
+      depositOrGuaranteeAmount: deposit.amount,
       unitId: primaryRow?.unitId ?? form.unitId,
       monthlyRent: computedTotalRent,
       monthlyCharges: form.pricingMode === "all-inclusive" ? 0 : computedTotalCharges,
@@ -264,24 +222,29 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
           ? (form.chargesBillingMode ?? "provision-reconciled")
           : "flat-rate",
     };
-    updateLease({ ...lease, ...formToPersist });
-    persistAssignments(lease.id);
-    const property = properties.find(p => p.id === formToPersist.propertyId);
-    if (formToPersist.lifecycleStage !== lease.lifecycleStage) {
-      void logLeaseStatusChange({
-        leaseId: lease.id,
-        portfolioId: property?.portfolioId ?? "",
-        fromStage: lease.lifecycleStage,
-        toStage: formToPersist.lifecycleStage,
-        reason: "edited",
-      });
-    }
+    await updateLeaseWithAssignmentsPersisted({ ...lease, ...formToPersist }, unitRows.map(row => ({
+      unitId: row.unitId,
+      rentShare: row.rentShare,
+      chargesShare: form.pricingMode === "all-inclusive" ? 0 : row.chargesShare,
+      startDate: row.startDate,
+      endDate: row.endDate,
+    })));
     toast({ title: "Lease updated" });
     onOpenChange(false);
     onSaved?.();
+    } catch (error) {
+      toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSave = () => {
+    if (deposit.error) return;
+    if (form.lifecycleStage !== lease.lifecycleStage) {
+      toast({ title: t("common.validationError"), description: "Change lease status using the dedicated action on the lease page.", variant: "destructive" });
+      return;
+    }
     const primaryRow = unitRows.find(isMainRow);
     if (unitRows.length === 0 || !primaryRow || !primaryRow.unitId) {
       toast({ title: "Validation Error", description: "Add at least one residential or main commercial unit.", variant: "destructive" });
@@ -336,21 +299,6 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
       toast({ title: "Validation Error", description: t("leases.dueDayRequired"), variant: "destructive" });
       return;
     }
-    if (form.lifecycleStage !== lease.lifecycleStage) {
-      const validation = canChangeLeaseStatus(lease.id, form.lifecycleStage, integrityState);
-      if (!validation.allowed) {
-        if (validation.overrideAllowed) {
-          setPendingOverrideValidation(validation);
-          setOverrideDialogOpen(true);
-          return;
-        }
-        toast({ title: "Status change blocked", description: validation.blockers.map(b => b.message).join(". "), variant: "destructive" });
-        return;
-      }
-      if (validation.warnings.length > 0) {
-        toast({ title: "Lease saved with warnings", description: validation.warnings.map(w => w.message).join(". ") });
-      }
-    }
     const draft: DraftAssignment[] = unitRows.map(r => ({
       unitId: r.unitId,
       startDate: r.startDate,
@@ -380,52 +328,34 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
         description: unitsValidation.warnings.map(w => w.message).join(". "),
       });
     }
-    executeLeaseSave();
-  };
-
-  const handleOverrideConfirm = (reason: string) => {
-    if (!pendingOverrideValidation) return;
-    addOverride({
-      entityType: "lease",
-      entityId: lease.id,
-      action: `status_change:${form.lifecycleStage}`,
-      blockerCodes: pendingOverrideValidation.blockers.map(b => b.code),
-      reason,
-    });
-    executeLeaseSave();
-    setPendingOverrideValidation(null);
+    void executeLeaseSave();
   };
 
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="w-[1080px] max-w-[95vw] max-h-[95vh] overflow-y-auto">
+        <DialogContent size="wide">
           <DialogHeader>
             <DialogTitle>{t("leases.edit")}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 mt-6">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("leases.leaseReference")} *</Label>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.leaseReference")} required>
                 <Input
                   value={form.leaseReference}
                   onChange={e => setForm(f => ({ ...f, leaseReference: e.target.value }))}
                   placeholder="e.g. BAIL-PAR-003"
                 />
-              </div>
-              <div>
-                <Label>{t("leases.property")} *</Label>
+              </FormField>
+              <FormField label={t("leases.property")} required>
                 <Select
                   value={form.propertyId}
-                  onValueChange={v => {
-                    setForm(f => ({ ...f, propertyId: v, unitId: "" }));
-                    setUnitRows([]);
-                  }}
+                  disabled
                 >
                   <SelectTrigger><SelectValue placeholder={t("leases.selectProperty")} /></SelectTrigger>
                   <SelectContent>{properties.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
                 </Select>
-              </div>
+              </FormField>
             </div>
 
             <div className="space-y-2">
@@ -435,7 +365,6 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-8"
                   disabled={!form.propertyId}
                   onClick={addUnitRow}
                 >
@@ -445,112 +374,15 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               {unitRows.length === 0 ? (
                 <p className="text-xs text-muted-foreground italic px-3 py-4 text-center">{t("leases.units.empty")}</p>
               ) : (
-                <Table className="w-full [&_th]:px-2 [&_td]:px-2">
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="h-9 w-auto">{t("leases.col.unit")}</TableHead>
-                      <TableHead className="h-9 w-auto">{t("leases.col.start")}</TableHead>
-                      <TableHead className="h-9 w-auto">{t("leases.col.end")}</TableHead>
-                      <TableHead className="h-9 w-auto text-right">{t("leases.monthlyRent")}</TableHead>
-                      {!allInclusive && (
-                        <TableHead className="h-9 w-auto text-right">{t("leases.monthlyCharges")}</TableHead>
-                      )}
-                      <TableHead className="h-9 w-auto text-right">{t("leases.units.total")}</TableHead>
-                      <TableHead className="h-9 w-[40px]" />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {unitRows.map((row, idx) => {
-                      const usedIds = new Set<string>(unitRows.filter((_, i) => i !== idx).map(x => x.unitId).filter(Boolean));
-                      const options = formUnits.filter(u => !usedIds.has(u.id));
-                      const rowTotal = (row.rentShare ?? 0) + (allInclusive ? 0 : (row.chargesShare ?? 0));
-                      return (
-                        <TableRow key={idx}>
-                          <TableCell className="py-1.5">
-                            <Select value={row.unitId} onValueChange={v => updateUnitRow(idx, { unitId: v })}>
-                              <SelectTrigger className="h-8 w-full min-w-[140px]"><SelectValue placeholder={t("leases.selectUnit")} /></SelectTrigger>
-                              <SelectContent>
-                                {options.map(u => (
-                                  <SelectItem key={u.id} value={u.id}>
-                                    {u.unitCode} — {u.unitLabel}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <Input
-                              type="date"
-                              value={row.startDate}
-                              max={row.endDate ?? undefined}
-                              onChange={ev => updateUnitRow(idx, { startDate: ev.target.value })}
-                              className="h-8 w-[140px]"
-                            />
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <Input
-                              type="date"
-                              value={row.endDate ?? ""}
-                              min={row.startDate || undefined}
-                              onChange={ev => updateUnitRow(idx, { endDate: ev.target.value || null })}
-                              className="h-8 w-[140px]"
-                            />
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <div className="flex items-center gap-1 justify-end">
-                              <Input
-                                type="number" min={0}
-                                value={row.rentShare}
-                                onChange={ev => updateUnitRow(idx, { rentShare: Number(ev.target.value) || 0 })}
-                                className="h-8 w-[90px] text-right"
-                              />
-                              <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                            </div>
-                          </TableCell>
-                          {!allInclusive && (
-                            <TableCell className="py-1.5">
-                              <div className="flex items-center gap-1 justify-end">
-                                <Input
-                                  type="number" min={0}
-                                  value={row.chargesShare}
-                                  onChange={ev => updateUnitRow(idx, { chargesShare: Number(ev.target.value) || 0 })}
-                                  className="h-8 w-[90px] text-right"
-                                />
-                                <span className="text-xs text-muted-foreground">{selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}</span>
-                              </div>
-                            </TableCell>
-                          )}
-                          <TableCell className="py-1.5 text-right font-medium">
-                            {fmtCurrency(rowTotal, selectedProperty?.currencyCode, selectedProperty?.locale)}
-                          </TableCell>
-                          <TableCell className="py-1.5">
-                            <Button type="button" variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeUnitRow(idx)}>
-                              <XIcon className="h-3.5 w-3.5" />
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                    <TableRow className="bg-muted/30 font-medium">
-                      <TableCell colSpan={3} className="py-2 text-xs uppercase tracking-wide text-muted-foreground">
-                        {t("leases.units.grandTotal")}
-                      </TableCell>
-                      <TableCell className="py-2 text-right">{fmtCurrency(totalRent, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      {!allInclusive && (
-                        <TableCell className="py-2 text-right">{fmtCurrency(totalCharges, selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      )}
-                      <TableCell className="py-2 text-right">{fmtCurrency(totalRent + (allInclusive ? 0 : totalCharges), selectedProperty?.currencyCode, selectedProperty?.locale)}</TableCell>
-                      <TableCell className="py-2" />
-                    </TableRow>
-                  </TableBody>
-                </Table>
+              <LeaseUnitFields rows={unitRows} units={formUnits} property={selectedProperty}
+                allInclusive={allInclusive} onUpdate={updateUnitRow} onRemove={removeUnitRow} />
               )}
               {unitDateConflictMessages.length > 0 && (
                 <div className="mt-2 rounded border border-destructive/30 bg-destructive/5 p-2">
                   <div className="flex items-start gap-2 text-xs text-destructive">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <div>
-                      <p className="font-medium">Date conflict</p>
+                      <p className="font-medium">{t("leases.unitChecks")}</p>
                       <ul className="mt-1 list-disc space-y-0.5 pl-4">
                         {unitDateConflictMessages.map(message => (
                           <li key={message}>{message}</li>
@@ -562,7 +394,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <Label className="mb-2 flex h-5 items-center">{t("leases.formula")} *</Label>
                 <Select
@@ -595,7 +427,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                     }));
                   }}
                 >
-                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {commonTiers.length === 0 && (
                       <SelectItem value="1" disabled>{t("leases.formula.notAvailable")}</SelectItem>
@@ -613,13 +445,12 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                   <p className="text-xs text-muted-foreground mt-1">{t("leases.formula.requiresCommonTiers")}</p>
                 )}
               </div>
-              <div>
-                <Label>{t("leases.dueDay")} *</Label>
+              <FormField label={t("leases.dueDay")} required>
                 <Input type="number" min={1} max={28} value={form.dueDayOfMonth} onChange={e => setForm(f => ({ ...f, dueDayOfMonth: Number(e.target.value) || 1 }))} />
-              </div>
+              </FormField>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <Label>{t("leases.tenant")} *</Label>
                 {(() => {
@@ -662,13 +493,13 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                                       {isPrimary ? (
                                         <span className="text-xs px-2 py-0.5 rounded bg-primary/10 text-primary">{t("leases.primaryTenant")}</span>
                                       ) : (
-                                        <Button type="button" variant="ghost" size="sm" className="h-7 text-xs" onClick={() => makePrimary(id)}>
+                                        <Button type="button" variant="ghost" size="sm" onClick={() => makePrimary(id)}>
                                           {t("leases.primaryTenant")}
                                         </Button>
                                       )}
                                     </TableCell>
                                     <TableCell className="py-1.5 w-10 text-right">
-                                      <Button type="button" variant="ghost" size="icon" className="h-7 w-7" onClick={() => removeTenant(id)}>
+                                      <Button type="button" variant="ghost" size="icon" onClick={() => removeTenant(id)}>
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </Button>
                                     </TableCell>
@@ -696,39 +527,29 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                 })()}
               </div>
               <div>
-                <Label>{t("leases.status")} *</Label>
-                <Select
-                  value={form.lifecycleStage}
-                  onValueChange={v => setForm(f => ({ ...f, lifecycleStage: v as LifecycleStage }))}
-                >
-                  <SelectTrigger><StatusBadge status={form.lifecycleStage} /></SelectTrigger>
-                  <SelectContent>{availableStatuses.map(s => <SelectItem key={s.value} value={s.value} textValue={s.label}><StatusBadge status={s.value} /></SelectItem>)}</SelectContent>
-                </Select>
-                <StatusTransitionAlert validation={statusValidation} />
+                <Label>{t("leases.status")}</Label>
+                <div className="flex h-10 items-center"><StatusBadge status={lease.lifecycleStage} /></div>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div><Label>{t("leases.signedDate")}</Label><Input type="date" value={form.signedDate ?? ""} onChange={e => setForm(f => ({ ...f, signedDate: e.target.value || null }))} /></div>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.signedDate")}><DateInput value={form.signedDate ?? ""} onChange={value => setForm(f => ({ ...f, signedDate: value || null }))} /></FormField>
             </div>
-            <div>
-              <Label>{t("leases.dueDay")} *</Label>
+            <FormField label={t("leases.dueDay")} required>
               <Input type="number" min={1} max={28} value={form.dueDayOfMonth} onChange={e => setForm(f => ({ ...f, dueDayOfMonth: Number(e.target.value) || 1 }))} />
-            </div>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <Label>{t("leases.deposit")}</Label>
+            </FormField>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField label={t("leases.deposit")} error={deposit.error && t(deposit.error)}>
                 <div className="flex items-center gap-1">
                   <Input
-                    type="number"
-                    min={0}
-                    value={form.depositOrGuaranteeAmount ?? ""}
-                    onChange={e => setForm(f => ({ ...f, depositOrGuaranteeAmount: e.target.value ? Number(e.target.value) : null }))}
+                    inputMode="decimal"
+                    value={depositText}
+                    onChange={e => setDepositText(e.target.value)}
                   />
                   <span className="text-xs text-muted-foreground">
                     {selectedProperty ? getCurrencySymbol(selectedProperty.currencyCode) : ""}
                   </span>
                 </div>
-              </div>
+              </FormField>
               <div>
                 <Label>{t("leases.noticePeriod")}</Label>
                 {(() => {
@@ -746,7 +567,7 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                         onChange={e => setNotice(e.target.value, parsed.unit)}
                       />
                       <Select value={parsed.unit} onValueChange={v => setNotice(parsed.value, v as NoticeUnit)}>
-                        <SelectTrigger className="flex-1"><SelectValue /></SelectTrigger>
+                        <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="days">{t("amendments.noticeUnit.days")}</SelectItem>
                           <SelectItem value="weeks">{t("amendments.noticeUnit.weeks")}</SelectItem>
@@ -794,24 +615,63 @@ export function LeaseEditDialog({ lease, open, onOpenChange, onSaved }: LeaseEdi
                 <p className="text-xs text-warning mt-1">{t("leases.allInclusive.chargesForced")}</p>
               )}
             </div>
-            <div><Label>{t("common.notes")}</Label><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></div>
+            <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <Label className="text-sm font-medium">{t("leaseDetail.rentIndexation")}</Label>
+                  <p className="mt-1 text-xs text-muted-foreground">{t("leaseIndexation.leaseHelp")}</p>
+                </div>
+                <Switch
+                  checked={!!form.indexationEnabled}
+                  onCheckedChange={checked => setForm(f => ({
+                    ...f,
+                    indexationEnabled: checked,
+                    indexationFrequency: "yearly",
+                    indexationBaseDate: checked ? (f.indexationBaseDate || f.startDate || null) : f.indexationBaseDate,
+                  }))}
+                />
+              </div>
+              {form.indexationEnabled && (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <FormField label={t("leaseIndexation.baseDate")}>
+                    <DateInput value={form.indexationBaseDate ?? ""} onChange={value => setForm(f => ({ ...f, indexationBaseDate: value || null }))} />
+                  </FormField>
+                  <FormField label={t("leaseIndexation.baseIndex")}>
+                    <Input type="number" min={0} step="0.0001" value={form.indexationBaseIndex ?? ""} onChange={e => setForm(f => ({ ...f, indexationBaseIndex: e.target.value ? Number(e.target.value) : null }))} />
+                  </FormField>
+                  <FormField label={t("leaseIndexation.currentIndex")}>
+                    <Input type="number" min={0} step="0.0001" value={form.indexationCurrentIndex ?? ""} onChange={e => setForm(f => ({ ...f, indexationCurrentIndex: e.target.value ? Number(e.target.value) : null }))} />
+                  </FormField>
+                  <FormField label={t("leaseIndexation.cap")}>
+                    <Input type="number" min={0} step="0.01" value={form.indexationCapPercent ?? ""} onChange={e => setForm(f => ({ ...f, indexationCapPercent: e.target.value ? Number(e.target.value) : null }))} />
+                  </FormField>
+                  <FormField label={t("leaseIndexation.rounding")}>
+                    <Select value={form.indexationRoundingMode ?? "nearest-cent"} onValueChange={value => setForm(f => ({ ...f, indexationRoundingMode: value as Lease["indexationRoundingMode"] }))}>
+                      <SelectTrigger><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="nearest-cent">{t("leaseIndexation.nearestCent")}</SelectItem>
+                        <SelectItem value="nearest-euro">{t("leaseIndexation.nearestEuro")}</SelectItem>
+                        <SelectItem value="none">{t("leaseIndexation.noMonthlyRounding")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </FormField>
+                  <div className="md:col-span-3">
+                    <Label>{t("leaseIndexation.regulatoryNotes")}</Label>
+                    <Textarea value={form.indexationNotes ?? ""} onChange={e => setForm(f => ({ ...f, indexationNotes: e.target.value }))} rows={2} />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <FormField label={t("common.notes")}><Textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3} /></FormField>
           </div>
-          <DialogFooter className="mt-6">
+          <DialogFooter>
             <Button variant="outline" onClick={() => onOpenChange(false)}>{t("action.cancel")}</Button>
-            <Button onClick={handleSave}>{t("action.save")}</Button>
+            <Button onClick={handleSave} disabled={saving}>{t("action.save")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {pendingOverrideValidation && (
-        <OverrideConfirmDialog
-          open={overrideDialogOpen}
-          onOpenChange={(v) => { setOverrideDialogOpen(v); if (!v) setPendingOverrideValidation(null); }}
-          validation={pendingOverrideValidation}
-          actionLabel="Override and Save"
-          onOverride={handleOverrideConfirm}
-        />
-      )}
     </>
   );
 }

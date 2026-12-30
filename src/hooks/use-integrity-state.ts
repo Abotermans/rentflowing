@@ -14,6 +14,7 @@ export function useIntegrityState(): IntegrityState {
     amendments: ctx.amendments,
     amendmentChanges: ctx.amendmentChanges,
     receivableItems: ctx.receivableItems,
+    chargesReconciliations: ctx.chargesReconciliations,
     cashReceipts: ctx.cashReceipts,
     allocations: ctx.allocations,
     tickets: ctx.tickets,
@@ -26,7 +27,7 @@ export function useIntegrityState(): IntegrityState {
     ctx.properties, ctx.units, ctx.tenants, ctx.leases, ctx.guarantees,
     ctx.leaseUnitAssignments,
     ctx.amendments, ctx.amendmentChanges,
-    ctx.receivableItems, ctx.cashReceipts, ctx.allocations, ctx.tickets,
+    ctx.receivableItems, ctx.chargesReconciliations, ctx.cashReceipts, ctx.allocations, ctx.tickets,
     ctx.costCategories, ctx.costEntries, ctx.allocationRules,
     ctx.allocationRuleUnitShares, ctx.costAllocationResults,
   ]);

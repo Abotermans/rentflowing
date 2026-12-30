@@ -1,10 +1,14 @@
+import { SectionHeader } from "@/components/shared/SectionHeader";
 import { useEffect, useMemo, useState } from "react";
+import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
+import { useBusinessNow } from "@/hooks/use-business-now";
 import { useAppData } from "@/context/AppContext";
 import { useSettings } from "@/context/SettingsContext";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import type { TranslationKey } from "@/i18n/translations";
+import { Card, CardContent } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "@/components/shared/StatusBadge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Plus, FileEdit, Eye, Trash2, AlertTriangle, Undo2, ChevronDown } from "lucide-react";
@@ -16,24 +20,21 @@ import {
 } from "@/lib/amendments";
 import { AmendmentDialog } from "./AmendmentDialog";
 import { AmendmentChangesDialog } from "./AmendmentChangesDialog";
-import type { LeaseAmendment, AmendmentStatus } from "@/types/amendments";
+import type { LeaseAmendment } from "@/types/amendments";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
+import { useToast } from "@/hooks/use-toast";
+import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
 
 interface Props {
   leaseId: string;
   newAmendmentSignal?: number;
 }
 
-const STATUS_CLS: Record<AmendmentStatus, string> = {
-  draft: "bg-muted text-muted-foreground",
-  scheduled: "bg-primary/15 text-primary border-primary/30",
-  active: "bg-success/15 text-success border-success/30",
-  ended: "bg-muted text-muted-foreground",
-  terminated: "bg-muted text-muted-foreground line-through",
-};
-
 export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
+  const businessNow = useBusinessNow();
   const { t, locale } = useSettings();
+  const { toast } = useToast();
+  const canWrite = usePortfolioWriteAccess();
   const {
     leases, units, tenants,
     deleteAmendment,
@@ -47,21 +48,23 @@ export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
   const [changesDialog, setChangesDialog] = useState<LeaseAmendment | null>(null);
 
   useEffect(() => {
-    if (newAmendmentSignal && newAmendmentSignal > 0) {
+    if (canWrite && newAmendmentSignal && newAmendmentSignal > 0) {
       setEditing(null);
       setDialogOpen(true);
     }
-  }, [newAmendmentSignal]);
+  }, [canWrite, newAmendmentSignal]);
 
   const ams = useMemo(() => getLeaseAmendments(leaseId, s.amendments), [leaseId, s.amendments]);
+  const property = s.properties.find(candidate => candidate.id === lease?.propertyId);
+  const today = propertyBusinessDateISO(property, businessNow);
   const current = useMemo(
-    () => lease ? getEffectiveLeaseTerms(leaseId, new Date().toISOString().slice(0, 10), s) : null,
-    [lease, leaseId, s],
+    () => lease ? getEffectiveLeaseTerms(leaseId, today, s) : null,
+    [lease, leaseId, s, today],
   );
   const original = useMemo(() => lease ? getOriginalLeaseTerms(leaseId, s) : null, [lease, leaseId, s]);
 
   if (!lease) return null;
-  const currency = "EUR";
+  const currency = property?.currencyCode ?? "EUR";
   const currentEndDate = current?.endDate ?? lease.endDate;
 
   const unitLabel = (id: string) => units.find(u => u.id === id)?.unitCode ?? id;
@@ -153,14 +156,10 @@ export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
   return (
     <Collapsible open={sectionOpen} onOpenChange={setSectionOpen}>
     <Card>
-      <CollapsibleTrigger asChild>
-        <CardHeader className="py-3 cursor-pointer flex-row items-center space-y-0">
-          <CardTitle className="text-base font-medium flex items-center gap-1.5 flex-1 justify-start">
-            {t("amendments.title")} <span className="text-muted-foreground">({ams.length})</span>
-          </CardTitle>
+      <SectionHeader titleClassName="flex items-center gap-1.5" title={<>{t("amendments.title")} <span className="text-muted-foreground">({ams.length})</span></>}>
           <div className="flex items-center gap-2">
-            {lease.lifecycleStage !== "draft" && (
-              <Button size="sm" className="h-8" onClick={(e) => { e.stopPropagation(); setEditing(null); setDialogOpen(true); }}>
+            {canWrite && lease.lifecycleStage !== "draft" && (
+              <Button size="sm" onClick={(e) => { e.stopPropagation(); setEditing(null); setDialogOpen(true); }}>
                 <Plus className="h-4 w-4 mr-1" />{t("amendments.add")}
               </Button>
             )}
@@ -168,8 +167,7 @@ export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
               <ChevronDown className={cn("h-4 w-4 transition-transform duration-200", sectionOpen && "rotate-180")} />
             </span>
           </div>
-        </CardHeader>
-      </CollapsibleTrigger>
+        </SectionHeader>
       <CollapsibleContent>
       <CardContent>
         <Tabs defaultValue="timeline" className="w-full">
@@ -231,36 +229,50 @@ export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
                           )}
                         </TableCell>
                         <TableCell className="py-1.5">
-                          <Badge className={STATUS_CLS[a.status]} variant="outline">
-                            {a.status === "active" ? t("amendments.badge.current") : t(`amendments.statusLabel.${a.status}` as any)}
-                          </Badge>
+                          <StatusBadge
+                            status={a.status}
+                            labelKey={a.status === "active" ? "amendments.badge.current" : `amendments.statusLabel.${a.status}` as TranslationKey}
+                          />
                         </TableCell>
                         <TableCell className="py-1.5">
                           <div className="flex gap-1" onClick={e => e.stopPropagation()}>
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(a)} aria-label={t("amendments.tooltip.edit")}>
-                                  {(a.status === "draft" || a.status === "scheduled")
+                                <Button size="icon" variant="ghost" onClick={() => openEdit(a)} aria-label={canWrite && (a.status === "draft" || a.status === "scheduled") ? t("amendments.tooltip.edit") : t("action.view")}>
+                                  {canWrite && (a.status === "draft" || a.status === "scheduled")
                                     ? <FileEdit className="h-3.5 w-3.5" />
                                     : <Eye className="h-3.5 w-3.5" />}
                                 </Button>
                               </TooltipTrigger>
-                              <TooltipContent>{t("amendments.tooltip.edit")}</TooltipContent>
+                              <TooltipContent>{canWrite && (a.status === "draft" || a.status === "scheduled") ? t("amendments.tooltip.edit") : t("action.view")}</TooltipContent>
                             </Tooltip>
-                            {a.status === "scheduled" && (
+                            {canWrite && a.status === "scheduled" && (
                               <Tooltip>
                                 <TooltipTrigger asChild>
-                                  <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => revertAmendmentToDraft(a.id)} aria-label={t("amendments.tooltip.revertDraft")}>
+                                  <Button size="icon" variant="ghost" onClick={async () => {
+                                    try {
+                                      await revertAmendmentToDraft(a.id);
+                                    } catch (error) {
+                                      toast({ title: t("settings.saveFailed"), description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+                                    }
+                                  }} aria-label={t("amendments.tooltip.revertDraft")}>
                                     <Undo2 className="h-3.5 w-3.5" />
                                   </Button>
                                 </TooltipTrigger>
                                 <TooltipContent>{t("amendments.tooltip.revertDraft")}</TooltipContent>
                               </Tooltip>
                             )}
-                            {a.status === "draft" && (
+                            {canWrite && a.status === "draft" && (
                               <Tooltip>
                                 <TooltipTrigger asChild>
-                                  <Button size="icon" variant="ghost" className="h-7 w-7 text-destructive" onClick={() => { if (confirm(t("amendments.confirmDelete"))) deleteAmendment(a.id); }} aria-label={t("amendments.tooltip.delete")}>
+                                  <Button size="icon" variant="ghost" className="text-destructive" onClick={async () => {
+                                    if (!confirm(t("amendments.confirmDelete"))) return;
+                                    try {
+                                      await deleteAmendment(a.id);
+                                    } catch (error) {
+                                      toast({ title: "Amendment could not be deleted", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+                                    }
+                                  }} aria-label={t("amendments.tooltip.delete")}>
                                     <Trash2 className="h-3.5 w-3.5" />
                                   </Button>
                                 </TooltipTrigger>
@@ -286,7 +298,7 @@ export function AmendmentsSection({ leaseId, newAmendmentSignal }: Props) {
       </CardContent>
       </CollapsibleContent>
       <AmendmentDialog
-        open={dialogOpen}
+        open={dialogOpen && (canWrite || !!editing)}
         onOpenChange={setDialogOpen}
         lease={lease}
         existing={editing}

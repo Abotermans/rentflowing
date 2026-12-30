@@ -1,12 +1,17 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { isOpenTicket } from "@/lib/portfolioFollowUp";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState, useEffect } from "react";
 import { useAppData } from "@/context/AppContext";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { StatusBadge } from "@/components/shared/StatusBadge";
 import { PriorityLabel } from "@/components/shared/PriorityLabel";
-import { Wrench, Plus, Search, Pencil, Trash2 } from "lucide-react";
+import { Wrench, Pencil, Trash2 } from "lucide-react";
 import { EmptyState } from "@/components/shared/EmptyState";
 import { Link } from "react-router-dom";
 import { formatDate } from "@/lib/formatters";
@@ -17,8 +22,7 @@ import {
   PROPERTY_ICON, VENDOR_ICON,
 } from "@/lib/filterIcons";
 import { CircleDot, Tag, AlertTriangle as AlertTriangleIcon } from "lucide-react";
-import { Input } from "@/components/ui/input";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
+import { DeleteDialog } from "@/components/shared/DeleteDialog";
 import { MaintenanceTicketDialog } from "@/components/maintenance/MaintenanceTicketDialog";
 import { useToast } from "@/hooks/use-toast";
 import { getTenantFullName } from "@/types";
@@ -28,11 +32,15 @@ import { useTableSort, sortRows } from "@/hooks/use-table-sort";
 import { SortableTableHead } from "@/components/shared/SortableTableHead";
 import { usePagination } from "@/hooks/use-pagination";
 import { TablePagination } from "@/components/common/TablePagination";
+import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
+import { usePortfolio } from "@/context/PortfolioContext";
 
 export default function Maintenance() {
   const { tickets, properties, units, tenants, vendors, deleteTicket } = useAppData();
   const { toast } = useToast();
   const { t } = useSettings();
+  const canWrite = usePortfolioWriteAccess();
+  const { loading: portfolioLoading } = usePortfolio();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
@@ -50,6 +58,7 @@ export default function Maintenance() {
   const { sort, toggle } = useTableSort<MSortKey>();
 
   const openAdd = () => {
+    if (!canWrite) return;
     if (properties.length === 0) {
       toast({ title: t("common.validationError"), description: "Create a property before opening maintenance tickets.", variant: "destructive" });
       navigate("/properties");
@@ -67,38 +76,42 @@ export default function Maintenance() {
   };
 
   useEffect(() => {
+    if (portfolioLoading) return;
     if (searchParams.get("create") === "1") {
       const propertyId = searchParams.get("propertyId") ?? undefined;
       const unitId = searchParams.get("unitId") ?? undefined;
-      setEditing(null);
-      setPrefillPropertyId(propertyId);
-      setPrefillUnitId(unitId);
-      setSheetOpen(true);
+      if (canWrite) {
+        setEditing(null);
+        setPrefillPropertyId(propertyId);
+        setPrefillUnitId(unitId);
+        setSheetOpen(true);
+      }
       const next = new URLSearchParams(searchParams);
       next.delete("create");
       next.delete("propertyId");
       next.delete("unitId");
       setSearchParams(next, { replace: true });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams]);
+  }, [canWrite, portfolioLoading, searchParams, setSearchParams]);
   const openEdit = (ticket: MaintenanceTicket) => {
+    if (!canWrite) return;
     setEditing(ticket);
     setPrefillPropertyId(undefined);
     setPrefillUnitId(undefined);
     setSheetOpen(true);
   };
 
-  const handleDelete = (id: string) => {
-    deleteTicket(id);
+  const handleDelete = async (id: string) => {
+    await deleteTicket(id);
     toast({ title: t("maintenance.toastDeleted") });
   };
 
+  const openOnly = searchParams.get("open") === "1";
   const filtered = tickets.filter(ticket => {
+    if (openOnly && !isOpenTicket(ticket.status)) return false;
     const prop = properties.find(p => p.id === ticket.propertyId);
     const unit = units.find(u => u.id === ticket.unitId);
-    const q = search.toLowerCase();
-    const matchSearch = !q || ticket.title.toLowerCase().includes(q) || (prop?.name.toLowerCase().includes(q) ?? false) || (unit?.unitCode.toLowerCase().includes(q) ?? false);
+    const matchSearch = matchesRecord(search, ticket.title, prop?.name, unit?.unitCode);
     const matchStatus = filterStatus.length === 0 || filterStatus.includes(ticket.status);
     const matchCategory = filterCategory.length === 0 || filterCategory.includes(ticket.category);
     const matchPriority = filterPriority.length === 0 || filterPriority.includes(ticket.priority);
@@ -130,22 +143,19 @@ export default function Maintenance() {
   const { pageItems, page, pageSize, setPage, setPageSize, total, totalPages, from, to } = usePagination(sorted);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold text-foreground">{t("maintenance.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("maintenance.add")}</Button>
-        </div>
-      </div>
+    <div className="page-shell">
+      <ListHeader title={t("maintenance.title")}
+        search={search} onSearch={setSearch} placeholder={t("maintenance.searchPlaceholder")}
+        action={t("maintenance.add")} onAdd={canWrite ? openAdd : undefined} />
 
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant={openOnly ? "default" : "outline"} aria-pressed={openOnly} onClick={() => {
+            const next = new URLSearchParams(searchParams);
+            if (openOnly) next.delete("open");
+            else next.set("open", "1");
+            setSearchParams(next, { replace: true });
+          }}>{t("dashboard.openTickets")}</Button>
           <MultiSelectFilter
             label={t("filter.status")}
             icon={CircleDot}
@@ -188,18 +198,28 @@ export default function Maintenance() {
             options={vendors.map(v => ({ value: v.id, label: v.vendorName, icon: VENDOR_ICON }))}
           />
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("maintenance.tickets")}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "reports.countTicket" : "maintenance.tickets")}
         </span>
       </div>
 
       {tickets.length === 0 ? (
-        <EmptyState icon={Wrench} title={t("maintenance.empty")} description={t("maintenance.emptyDesc")} actionLabel={t("maintenance.add")} onAction={openAdd} />
+        <EmptyState icon={Wrench} title={t("maintenance.empty")} description={t("maintenance.emptyDesc")} actionLabel={canWrite ? t("maintenance.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterStatus([]);
+          setFilterCategory([]);
+          setFilterPriority([]);
+          setFilterProperty([]);
+          setFilterVendor([]);
+          const next = new URLSearchParams(searchParams);
+          next.delete("open");
+          setSearchParams(next, { replace: true });
+        }} />
       ) : (
         <Card>
-          <Table>
+          <RecordTable summary={["title", "status", "property", "priority"]}>
             <TableHeader>
               <TableRow>
                 <SortableTableHead sortKey="title" sort={sort} onSort={toggle}>{t("maintenance.titleField")}</SortableTableHead>
@@ -212,7 +232,7 @@ export default function Maintenance() {
                 <SortableTableHead sortKey="vendor" sort={sort} onSort={toggle}>{t("maintenance.vendor")}</SortableTableHead>
                 <SortableTableHead sortKey="created" sort={sort} onSort={toggle}>{t("maintenance.created")}</SortableTableHead>
                 <SortableTableHead sortKey="scheduled" sort={sort} onSort={toggle}>{t("maintenance.scheduled")}</SortableTableHead>
-                <TableHead className="text-right">{t("maintenance.actions")}</TableHead>
+                {canWrite && <TableHead className="text-right">{t("maintenance.actions")}</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -235,29 +255,34 @@ export default function Maintenance() {
                     <TableCell className="text-muted-foreground">{vendor ? <Link to={`/vendors/${vendor.id}`} className="hover:underline" onClick={e => e.stopPropagation()}>{vendor.vendorName}</Link> : "—"}</TableCell>
                     <TableCell className="text-muted-foreground">{formatDate(ticket.createdDate)}</TableCell>
                     <TableCell className="text-muted-foreground">{ticket.scheduledDate ? formatDate(ticket.scheduledDate) : "—"}</TableCell>
-                    <TableCell className="text-right">
+                    {canWrite && <TableCell className="text-right">
                       <div className="flex justify-end gap-1" onClick={e => e.stopPropagation()}>
-                        <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(ticket)}><Pencil className="h-3.5 w-3.5" /></Button>
-                        <AlertDialog>
-                          <AlertDialogTrigger asChild><Button variant="ghost" size="icon" className="h-8 w-8 text-destructive"><Trash2 className="h-3.5 w-3.5" /></Button></AlertDialogTrigger>
-                          <AlertDialogContent>
-                            <AlertDialogHeader><AlertDialogTitle>{t("maintenance.deleteTitle")}</AlertDialogTitle><AlertDialogDescription>{t("maintenance.deleteItemDesc")}</AlertDialogDescription></AlertDialogHeader>
-                            <AlertDialogFooter><AlertDialogCancel>{t("action.cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => handleDelete(ticket.id)}>{t("action.delete")}</AlertDialogAction></AlertDialogFooter>
-                          </AlertDialogContent>
-                        </AlertDialog>
+                        <Button variant="ghost" size="icon" onClick={() => openEdit(ticket)}><Pencil className="h-3.5 w-3.5" /></Button>
+                        <DeleteDialog
+                          entityType="ticket"
+                          entityId={ticket.id}
+                          entityLabel={ticket.title}
+                          onDelete={handleDelete}
+                          title={t("maintenance.deleteTitle")}
+                          description={t("maintenance.deleteItemDesc")}
+                          cancelLabel={t("action.cancel")}
+                          confirmLabel={t("action.delete")}
+                          pendingLabel={t("action.deleting")}
+                          trigger={<Button variant="ghost" size="icon" className="text-destructive" aria-label={`${t("action.delete")} ${ticket.title}`} title={`${t("action.delete")} ${ticket.title}`}><Trash2 className="h-3.5 w-3.5" /></Button>}
+                        />
                       </div>
-                    </TableCell>
+                    </TableCell>}
                   </TableRow>
                 );
               })}
             </TableBody>
-          </Table>
+          </RecordTable>
           <TablePagination page={page} pageSize={pageSize} total={total} totalPages={totalPages} from={from} to={to} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </Card>
       )}
 
       <MaintenanceTicketDialog
-        open={sheetOpen}
+        open={canWrite && sheetOpen}
         onOpenChange={setSheetOpen}
         editing={editing}
         prefillPropertyId={prefillPropertyId}

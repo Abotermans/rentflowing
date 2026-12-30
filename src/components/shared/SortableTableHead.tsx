@@ -30,6 +30,7 @@ export function SortableTableHead<K extends string>({
   const Icon = !active ? ChevronsUpDown : dir === "asc" ? ChevronUp : ChevronDown;
   return (
     <TableHead
+      aria-sort={active ? dir === "asc" ? "ascending" : "descending" : undefined}
       className={cn(
         align === "right" && "text-right",
         align === "center" && "text-center",
@@ -40,7 +41,7 @@ export function SortableTableHead<K extends string>({
         type="button"
         onClick={() => onSort(sortKey)}
         className={cn(
-          "inline-flex items-center gap-1 select-none hover:text-foreground transition-colors",
+          "inline-flex min-h-9 items-center gap-1 rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring select-none hover:text-foreground transition-colors",
           align === "right" && "flex-row-reverse",
           align === "center" && "mx-auto",
           active ? "text-foreground" : "text-muted-foreground",

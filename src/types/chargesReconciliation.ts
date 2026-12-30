@@ -5,6 +5,8 @@ export interface ChargesReconciliation {
   leaseId: string;
   periodStart: string;
   periodEnd: string;
+  /** Absent for historical settlements based on collections. */
+  provisionsBilled?: number | null;
   provisionsCollected: number;
   actualRecoverable: number;
   delta: number;

@@ -50,14 +50,13 @@ export function RentTiersEditor({ baseRent, rentTiers, currencyCode, locale, onC
         <TableBody>
           <TableRow>
             <TableCell>
-              <Input type="number" value={1} disabled className="h-8" />
+              <Input type="number" value={1} disabled />
             </TableCell>
             <TableCell>
               <Input
                 type="number" min={0}
                 value={baseRent ?? ""}
                 onChange={e => updateBase(e.target.value ? Number(e.target.value) : null)}
-                className="h-8"
               />
             </TableCell>
             <TableCell className="text-right text-sm text-muted-foreground">{totalFor(1, baseRent)}</TableCell>
@@ -70,7 +69,6 @@ export function RentTiersEditor({ baseRent, rentTiers, currencyCode, locale, onC
                   type="number" min={2} step={1}
                   value={tier.durationMonths}
                   onChange={e => updateTier(idx, { durationMonths: Math.max(2, Number(e.target.value) || 2) })}
-                  className="h-8"
                 />
               </TableCell>
               <TableCell>
@@ -78,12 +76,11 @@ export function RentTiersEditor({ baseRent, rentTiers, currencyCode, locale, onC
                   type="number" min={0}
                   value={tier.monthlyRent}
                   onChange={e => updateTier(idx, { monthlyRent: Number(e.target.value) || 0 })}
-                  className="h-8"
                 />
               </TableCell>
               <TableCell className="text-right text-sm text-muted-foreground">{totalFor(tier.durationMonths, tier.monthlyRent)}</TableCell>
               <TableCell>
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => removeTier(idx)} aria-label={t("action.delete")}>
+                <Button variant="ghost" size="icon" onClick={() => removeTier(idx)} aria-label={t("action.delete")}>
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
               </TableCell>
@@ -91,7 +88,7 @@ export function RentTiersEditor({ baseRent, rentTiers, currencyCode, locale, onC
           ))}
         </TableBody>
       </Table>
-      <Button type="button" variant="outline" size="sm" className="h-8" onClick={addTier}>
+      <Button type="button" variant="outline" size="sm" onClick={addTier}>
         <Plus className="h-3.5 w-3.5 mr-1" />{t("units.addTier")}
       </Button>
     </div>

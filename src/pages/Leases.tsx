@@ -1,28 +1,39 @@
+import { NoResults } from "@/components/shared/NoResults";
+import { inLeaseView, leaseView, leaseViews } from "@/lib/portfolioFollowUp";
+import { ListHeader } from "@/components/shared/ListHeader";
+import { RecordTable } from "@/components/shared/RecordTable";
+import { matchesRecord } from "@/lib/recordSearch";
 import { useState, useMemo } from "react";
+import { propertyBusinessDateISO } from "@/lib/businessTimeZone";
+import { useBusinessNow } from "@/hooks/use-business-now";
+import { isLeaseEndingWithinDays } from "@/lib/leaseExpiry";
 import { useAppData } from "@/context/AppContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { StatusBadge } from "@/components/shared/StatusBadge";
-import { FileText, Plus, Search, Pencil, Bell, Clock, CheckCircle2, Undo2, AlertTriangle, Info } from "lucide-react";
+import { FileText, Pencil, Bell, Clock, CheckCircle2, AlertTriangle, Info } from "lucide-react";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { GuaranteeStatusBadge } from "@/components/shared/GuaranteeStatusBadge";
+import { GUARANTEE_DISPLAY } from "@/lib/guaranteeStatus";
 import { EmptyState } from "@/components/shared/EmptyState";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { formatCurrency, formatDate } from "@/lib/formatters";
+import { formatMoneyGroups } from "@/lib/money";
+import { groupReceivableBalances } from "@/lib/receivableBalances";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { MultiSelectFilter } from "@/components/ui/multi-select-filter";
 import { LEASE_STATUS_ICONS, PROPERTY_ICON } from "@/lib/filterIcons";
 import { FileCheck } from "lucide-react";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 
-import { Lease, LifecycleStage, LeaseStatus, RentFormula, GuaranteeStatus, TenantStatus, Tenant, getTenantFullName, getLeaseStatus, GUARANTEE_TYPE_LABELS, isAncillaryUnitType } from "@/types";
+import { Lease, LifecycleStage, LeaseStatus, RentFormula, TenantStatus, Tenant, getTenantFullName, getLeaseStatus, GUARANTEE_TYPE_LABELS, isAncillaryUnitType } from "@/types";
 import { X as XIcon } from "lucide-react";
 import type { TranslationKey } from "@/i18n/translations";
-import type { LucideIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { useSettings } from "@/context/SettingsContext";
 import { useIntegrityState } from "@/hooks/use-integrity-state";
@@ -39,7 +50,10 @@ import { SortableTableHead } from "@/components/shared/SortableTableHead";
 import { usePagination } from "@/hooks/use-pagination";
 import { TablePagination } from "@/components/common/TablePagination";
 import { LeaseEditDialog } from "@/components/leases/LeaseEditDialog";
+import { displayedMonthlyTotal } from "@/lib/leaseBillingDisplay";
 import { LeaseAddDialog } from "@/components/leases/LeaseAddDialog";
+import { cn } from "@/lib/utils";
+import { usePortfolioWriteAccess } from "@/hooks/use-portfolio-write-access";
 
 const LEASE_STAGES: { value: LifecycleStage; label: string }[] = [
   { value: "draft", label: "Draft" },
@@ -50,16 +64,16 @@ const LEASE_STAGES: { value: LifecycleStage; label: string }[] = [
   { value: "terminated", label: "Terminated" },
 ];
 
-const LEASE_STATUS_FILTERS: { value: LeaseStatus; label: string }[] = [
-  { value: "draft", label: "Draft" },
-  { value: "pending-signature", label: "Pending Signature" },
-  { value: "signed", label: "Signed" },
-  { value: "active", label: "Active" },
-  { value: "under-notice", label: "Under notice" },
-  { value: "overdue-end", label: "Overdue end" },
-  { value: "ended", label: "Ended" },
-  { value: "terminated", label: "Terminated" },
-];
+const LEASE_STATUS_FILTERS = [
+  { value: "draft", label: "status.draft" },
+  { value: "pending-signature", label: "status.pendingSignature" },
+  { value: "signed", label: "status.signed" },
+  { value: "active", label: "status.active" },
+  { value: "under-notice", label: "status.underNotice" },
+  { value: "overdue-end", label: "status.overdueEnd" },
+  { value: "ended", label: "status.ended" },
+  { value: "terminated", label: "status.terminated" },
+] as const;
 
 type LeaseFormData = Omit<Lease, "id" | "createdAt" | "updatedAt">;
 type TenantFormData = Omit<Tenant, "id" | "createdAt" | "updatedAt">;
@@ -70,28 +84,25 @@ const TENANT_STATUSES: { value: TenantStatus; label: string }[] = [
   { value: "former", label: "Former" },
 ];
 
-const GUARANTEE_DISPLAY: Record<GuaranteeStatus, { icon: LucideIcon; labelKey: TranslationKey; className: string }> = {
-  active:               { icon: CheckCircle2,  labelKey: "guarantee.deposited",         className: "text-success" },
-  released:             { icon: Undo2,         labelKey: "guarantee.released",          className: "text-muted-foreground" },
-  pending:              { icon: Clock,         labelKey: "guarantee.waiting",           className: "text-warning" },
-  incomplete:           { icon: Clock,         labelKey: "guarantee.waiting",           className: "text-warning" },
-  "partially-retained": { icon: AlertTriangle, labelKey: "guarantee.partiallyRetained", className: "text-warning" },
-};
-
 const ALLOWED_TRANSITIONS: Record<LifecycleStage, LifecycleStage[]> = {
   draft: ["draft", "pending-signature"],
   "pending-signature": ["pending-signature", "draft", "signed"],
-  signed: ["signed", "active", "terminated"],
+  signed: ["signed", "pending-signature", "active", "terminated"],
   active: ["active", "ended", "terminated"],
   ended: ["ended", "terminated"],
   terminated: ["terminated"],
 };
 
 export default function Leases() {
+  const mobile = useIsMobile();
+  const businessNow = useBusinessNow();
   const navigate = useNavigate();
-  const { leases, tenants, units, properties, leaseUnitAssignments, addLease, updateLease, addTenant, getActiveLease, getGuaranteeByLease, getLeaseAssignments, setLeaseUnits, getAncillaryLeaseUnits, getReceivableItemsByLease } = useAppData();
+  const [params, setParams] = useSearchParams();
+  const view = leaseView(params.get("followUp"));
+  const { leases, tenants, units, properties, leaseUnitAssignments, addLease, updateLeasePersisted, updateLeaseWithAssignmentsPersisted, getActiveLease, getGuaranteeByLease, getLeaseAssignments, getAncillaryLeaseUnits, getReceivableItemsByLease } = useAppData();
   const { toast } = useToast();
   const { t } = useSettings();
+  const canWrite = usePortfolioWriteAccess();
   const integrityState = useIntegrityState();
   const { addOverride } = useOverrideHistory();
   const [overrideDialogOpen, setOverrideDialogOpen] = useState(false);
@@ -104,7 +115,7 @@ export default function Leases() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editingLease, setEditingLease] = useState<Lease | null>(null);
 
-  type LSortKey = "reference" | "tenant" | "property" | "unit" | "formula" | "status" | "guarantee" | "start" | "end" | "total" | "receivables";
+  type LSortKey = "reference" | "tenant" | "unit" | "formula" | "status" | "guarantee" | "start" | "end" | "total" | "receivables";
   const { sort, toggle } = useTableSort<LSortKey>();
 
   const emptyForm: LeaseFormData = {
@@ -156,6 +167,7 @@ export default function Leases() {
   const [pendingExistingTenantId, setPendingExistingTenantId] = useState<string>("");
 
   const openAdd = () => {
+    if (!canWrite) return;
     if (properties.length === 0) {
       toast({ title: t("common.validationError"), description: "Create a property before adding leases.", variant: "destructive" });
       navigate("/properties");
@@ -176,10 +188,11 @@ export default function Leases() {
     setSheetOpen(true);
   };
   const openEdit = (l: Lease) => {
+    if (!canWrite) return;
     setEditingLease(l);
     const { id, createdAt, updatedAt, ...rest } = l;
     setForm(rest);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = propertyBusinessDateISO(properties.find(property => property.id === l.propertyId));
     const all = getLeaseAssignments(l.id)
       .filter(a => !a.endDate || a.endDate >= today)
       .sort((a, b) => Number(isMainRow(b)) - Number(isMainRow(a)));
@@ -213,16 +226,7 @@ export default function Leases() {
     return LEASE_STAGES.filter(s => allowed.includes(s.value));
   }, [editingLease]);
 
-  const executeLeaseSave = () => {
-    const persistAssignments = (leaseId: string) => {
-      const draft = unitRows.map(r => ({
-        unitId: r.unitId,
-        rentShare: r.rentShare,
-        chargesShare: r.chargesShare,
-        startDate: form.startDate,
-      }));
-      setLeaseUnits(leaseId, form.propertyId, draft);
-    };
+  const executeLeaseSave = async () => {
     // Derive lease-level totals + primary unit id from the rows table.
     const primaryRow = unitRows.find(isMainRow);
     const totalRent = unitRows.reduce((s, r) => s + (r.rentShare ?? 0), 0);
@@ -234,13 +238,32 @@ export default function Leases() {
       monthlyCharges: totalCharges,
     };
     if (editingLease) {
-      updateLease({ ...editingLease, ...formToPersist });
-      persistAssignments(editingLease.id);
+      try {
+        await updateLeaseWithAssignmentsPersisted({ ...editingLease, ...formToPersist }, unitRows.map(row => ({
+          unitId: row.unitId, rentShare: row.rentShare, chargesShare: row.chargesShare,
+          startDate: form.startDate,
+        })));
+      } catch (error) {
+        toast({ title: "Lease could not be saved", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+        return;
+      }
       toast({ title: "Lease updated" });
     } else {
-      const created = addLease({ ...formToPersist });
-      persistAssignments(created.id);
+      let created: Lease;
+      try {
+        created = await addLease({ ...formToPersist }, { receivableAssignments: unitRows.map(r => ({
+          unitId: r.unitId,
+          rentShare: r.rentShare,
+          chargesShare: r.chargesShare,
+          startDate: form.startDate,
+          endDate: null,
+        })) });
+      } catch (error) {
+        toast({ title: "Lease could not be saved", description: error instanceof Error ? error.message : undefined, variant: "destructive" });
+        return;
+      }
       toast({ title: "Lease added" });
+      navigate(`/leases/${created.id}`);
     }
     setSheetOpen(false);
   };
@@ -344,11 +367,17 @@ export default function Leases() {
         description: unitsValidation.warnings.map(w => w.message).join(". "),
       });
     }
-    executeLeaseSave();
+    void executeLeaseSave();
   };
 
-  const handleLeaseOverrideConfirm = (reason: string) => {
+  const handleLeaseOverrideConfirm = async (reason: string) => {
     if (!editingLease || !pendingOverrideValidation) return;
+    try {
+      await updateLeasePersisted({ ...editingLease, ...form });
+    } catch (error) {
+      toast({ title: "Lease could not be saved", description: error instanceof Error ? error.message : String(error), variant: "destructive" });
+      return;
+    }
     addOverride({
       entityType: "lease",
       entityId: editingLease.id,
@@ -356,73 +385,74 @@ export default function Leases() {
       blockerCodes: pendingOverrideValidation.blockers.map(b => b.code),
       reason,
     });
-    updateLease({ ...editingLease, ...form });
     setSheetOpen(false);
     toast({ title: "Lease updated (overridden)", description: `Override reason: ${reason}` });
     setPendingOverrideValidation(null);
   };
 
 
-  const now = new Date();
-  const in90Days = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
-
   // Derive a lease-level receivables status from its receivable items.
   // Used both in the table cell and as a sort key.
-  const todayStr = new Date().toISOString().slice(0, 10);
   const getLeaseReceivablesSummary = (leaseId: string) => {
+    const lease = leases.find(item => item.id === leaseId);
+    const today = propertyBusinessDateISO(properties.find(property => property.id === lease?.propertyId), businessNow);
     const items = getReceivableItemsByLease(leaseId).filter(
       ri => ri.status !== "cancelled" && ri.status !== "written-off",
     );
     if (items.length === 0) {
-      return { state: "none" as const, outstanding: 0, overdue: 0, rank: 0, currencyCode: null as string | null };
+      return { state: "none" as const, outstanding: [], overdue: [], rank: 0 };
     }
-    let outstanding = 0;
-    let overdue = 0;
-    let anyAllocated = false;
-    for (const ri of items) {
-      outstanding += ri.outstandingAmount;
-      if (ri.outstandingAmount > 0 && ri.dueDate < todayStr) overdue += ri.outstandingAmount;
-      if (ri.allocatedAmount > 0) anyAllocated = true;
-    }
+    const { outstanding, overdue } = groupReceivableBalances(items, () => today);
+    const anyAllocated = items.some(ri => ri.allocatedAmount > 0);
     let state: "paid" | "open" | "partial" | "overdue";
     let rank: number;
-    if (outstanding <= 0) { state = "paid"; rank = 1; }
-    else if (overdue > 0) { state = "overdue"; rank = 4; }
+    if (outstanding.length === 0) { state = "paid"; rank = 1; }
+    else if (overdue.length > 0) { state = "overdue"; rank = 4; }
     else if (anyAllocated) { state = "partial"; rank = 2; }
     else { state = "open"; rank = 3; }
-    return { state, outstanding, overdue, rank, currencyCode: items[0].currencyCode };
+    return { state, outstanding, overdue, rank };
+  };
+
+  const dateForLease = (lease: Lease) => propertyBusinessDateISO(
+    properties.find(property => property.id === lease.propertyId),
+    businessNow,
+  );
+  const leaseStatus = (lease: Lease) => getLeaseStatus(lease, dateForLease(lease));
+  // Sorting and rendering share one dated calculation per lease for this render.
+  const monthlyTotals = new Map<string, number | null>();
+  const monthlyTotalFor = (lease: Lease) => {
+    if (!monthlyTotals.has(lease.id)) {
+      monthlyTotals.set(lease.id, displayedMonthlyTotal(lease, dateForLease(lease), integrityState));
+    }
+    return monthlyTotals.get(lease.id) ?? null;
   };
 
   const filtered = leases.filter(l => {
+    if (view && !inLeaseView(l, dateForLease(l), view)) return false;
     const tenant = tenants.find(t => t.id === l.primaryTenantId);
     const prop = properties.find(p => p.id === l.propertyId);
-    const q = search.toLowerCase();
-    const matchSearch = !q || l.leaseReference.toLowerCase().includes(q) ||
-      (tenant ? getTenantFullName(tenant).toLowerCase().includes(q) : false) ||
-      (prop?.name.toLowerCase().includes(q) ?? false);
-    const matchStatus = filterStatus.length === 0 || filterStatus.includes(getLeaseStatus(l));
+    const matchSearch = matchesRecord(search, l.leaseReference, tenant && getTenantFullName(tenant), prop?.name, units.find(unit => unit.id === l.unitId)?.unitCode);
+    const matchStatus = filterStatus.length === 0 || filterStatus.includes(leaseStatus(l));
     const matchProperty = filterProperty.length === 0 || filterProperty.includes(l.propertyId);
-    const matchEnding = !filterEndingSoon || (l.lifecycleStage === "active" && new Date(l.endDate) <= in90Days);
-    const matchNotice = !filterUnderNotice || l.noticeGiven;
+    const matchEnding = !filterEndingSoon || isLeaseEndingWithinDays(l, dateForLease(l), 90);
+    const matchNotice = !filterUnderNotice || leaseStatus(l) === "under-notice";
     return matchSearch && matchStatus && matchProperty && matchEnding && matchNotice;
   });
 
   const sorted = sortRows(filtered, sort, (l, key) => {
     const tenant = tenants.find(t => t.id === l.primaryTenantId);
-    const prop = properties.find(p => p.id === l.propertyId);
     const unit = units.find(u => u.id === l.unitId);
     const guarantee = getGuaranteeByLease(l.id);
     switch (key) {
       case "reference": return l.leaseReference;
       case "tenant": return tenant ? getTenantFullName(tenant) : "";
-      case "property": return prop?.name ?? "";
       case "unit": return unit?.unitCode ?? "";
       case "formula": return l.rentFormula;
-      case "status": return getLeaseStatus(l);
+      case "status": return leaseStatus(l);
       case "guarantee": return guarantee?.status ?? null;
       case "start": return l.startDate;
       case "end": return l.endDate;
-      case "total": return l.monthlyRent + l.monthlyCharges;
+      case "total": return monthlyTotalFor(l);
       case "receivables": return getLeaseReceivablesSummary(l.id).rank;
     }
   });
@@ -502,28 +532,35 @@ export default function Leases() {
     }));
   };
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold text-foreground">{t("leases.title")}</h1>
-        </div>
-        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <div className="relative flex min-w-0 flex-1 sm:inline-flex sm:flex-none">
-            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input placeholder={t("action.search")} value={search} onChange={e => setSearch(e.target.value)} className="pl-9 h-9 min-w-[180px] max-w-[400px] w-full [field-sizing:content]" />
-          </div>
-          <Button onClick={openAdd} size="sm"><Plus className="h-4 w-4 mr-2" />{t("leases.add")}</Button>
-        </div>
-      </div>
+    <div className="page-shell">
+      <ListHeader title={t("leases.title")}
+        search={search} onSearch={setSearch} placeholder={t("leases.searchPlaceholder")}
+        action={t("leases.add")} onAdd={canWrite ? openAdd : undefined} />
 
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          {view && (
+            <Button size="sm" variant="secondary" className="h-auto min-h-9 whitespace-normal bg-accent text-accent-foreground"
+              aria-label={t("filter.clear") + ": " + t(leaseViews[view])}
+              onClick={() => {
+                const next = new URLSearchParams(params);
+                next.delete("followUp");
+                setParams(next, { replace: true });
+              }}>
+              {t(leaseViews[view])}<XIcon className="h-4 w-4" />
+            </Button>
+          )}
           <MultiSelectFilter
             label={t("filter.status")}
             icon={FileCheck}
             values={filterStatus}
             onChange={setFilterStatus}
-            options={LEASE_STATUS_FILTERS.map(s => ({ value: s.value, label: s.label, icon: LEASE_STATUS_ICONS[s.value] }))}
+            options={LEASE_STATUS_FILTERS.map(s => ({
+              value: s.value,
+              label: t(s.label),
+              icon: LEASE_STATUS_ICONS[s.value],
+              content: <StatusBadge status={s.value} />,
+            }))}
           />
           <MultiSelectFilter
             label={t("filter.property")}
@@ -532,30 +569,38 @@ export default function Leases() {
             onChange={setFilterProperty}
             options={properties.map(p => ({ value: p.id, label: p.name, icon: PROPERTY_ICON }))}
           />
-          <Button variant={filterEndingSoon ? "default" : "outline"} size="sm" className="h-9 font-normal" onClick={() => setFilterEndingSoon(!filterEndingSoon)}>
-            <Clock className="h-3.5 w-3.5 text-muted-foreground mr-1.5" />{t("filter.endingSoon")}
+          <Button aria-pressed={filterEndingSoon} variant={filterEndingSoon ? "default" : "outline"} size="sm" className="font-normal" onClick={() => setFilterEndingSoon(!filterEndingSoon)}>
+            <Clock className={cn("h-3.5 w-3.5 mr-1.5", filterEndingSoon ? "text-primary-foreground" : "text-muted-foreground")} />{t("filter.endingSoon")}
           </Button>
-          <Button variant={filterUnderNotice ? "default" : "outline"} size="sm" className="h-9 font-normal" onClick={() => setFilterUnderNotice(!filterUnderNotice)}>
-            <Bell className="h-3.5 w-3.5 text-muted-foreground mr-1.5" />{t("filter.underNotice")}
+          <Button aria-pressed={filterUnderNotice} variant={filterUnderNotice ? "default" : "outline"} size="sm" className="font-normal" onClick={() => setFilterUnderNotice(!filterUnderNotice)}>
+            <Bell className={cn("h-3.5 w-3.5 mr-1.5", filterUnderNotice ? "text-primary-foreground" : "text-muted-foreground")} />{t("filter.underNotice")}
           </Button>
         </div>
-        <span className="text-sm text-muted-foreground whitespace-nowrap mt-1.5">
-          {filtered.length} {t("leases.title").toLowerCase()}
+        <span className="text-sm text-muted-foreground whitespace-nowrap">
+          {filtered.length} {t(filtered.length === 1 ? "reports.countLease" : "leases.title").toLowerCase()}
         </span>
       </div>
 
       {leases.length === 0 ? (
-        <EmptyState icon={FileText} title={t("leases.empty")} description={t("leases.emptyDesc")} actionLabel={t("leases.add")} onAction={openAdd} />
+        <EmptyState icon={FileText} title={t("leases.empty")} description={t("leases.emptyDesc")} actionLabel={canWrite ? t("leases.add") : undefined} onAction={canWrite ? openAdd : undefined} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={Search} title={t("filter.noResults")} description={t("filter.noResultsDesc")} />
+        <NoResults onReset={() => {
+          setSearch("");
+          setFilterStatus([]);
+          setFilterProperty([]);
+          setFilterEndingSoon(false);
+          setFilterUnderNotice(false);
+          const next = new URLSearchParams(params);
+          next.delete("followUp");
+          setParams(next, { replace: true });
+        }} />
       ) : (
         <Card>
-          <Table>
+          <RecordTable summary={["reference", "status", "tenant", "total"]}>
             <TableHeader>
               <TableRow>
                 <SortableTableHead sortKey="reference" sort={sort} onSort={toggle}>{t("leases.reference")}</SortableTableHead>
                 <SortableTableHead sortKey="tenant" sort={sort} onSort={toggle}>{t("leases.tenant")}</SortableTableHead>
-                <SortableTableHead sortKey="property" sort={sort} onSort={toggle}>{t("leases.property")}</SortableTableHead>
                 <SortableTableHead sortKey="unit" sort={sort} onSort={toggle}>{t("leases.unit")}</SortableTableHead>
                 <SortableTableHead sortKey="formula" sort={sort} onSort={toggle}>{t("leases.formula")}</SortableTableHead>
                 <SortableTableHead sortKey="status" sort={sort} onSort={toggle}>{t("leases.status")}</SortableTableHead>
@@ -564,11 +609,12 @@ export default function Leases() {
                 <SortableTableHead sortKey="end" sort={sort} onSort={toggle}>{t("leases.end")}</SortableTableHead>
                 <SortableTableHead sortKey="total" sort={sort} onSort={toggle} align="right">{t("leases.total")}</SortableTableHead>
                 <SortableTableHead sortKey="receivables" sort={sort} onSort={toggle}>{t("leases.receivables")}</SortableTableHead>
-                <TableHead className="text-right">{t("leases.actions")}</TableHead>
+                {canWrite && <TableHead className="text-right">{t("leases.actions")}</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedLeases.map(l => {
+                const monthlyTotal = monthlyTotalFor(l);
                 const tenant = tenants.find(t => t.id === l.primaryTenantId);
                 const prop = properties.find(p => p.id === l.propertyId);
                 const unit = units.find(u => u.id === l.unitId);
@@ -579,23 +625,22 @@ export default function Leases() {
                   <TableRow key={l.id} className="cursor-pointer" onClick={() => navigate(`/leases/${l.id}`)}>
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       <div className="flex items-center gap-1.5">
-                        <span>{l.leaseReference}</span>
+                        <Link to={`/leases/${l.id}`} className="font-medium hover:text-primary" onClick={e => e.stopPropagation()}>{l.leaseReference}</Link>
                       </div>
                     </TableCell>
                     <TableCell className="text-muted-foreground">
                       {tenant ? <Link to={`/tenants/${tenant.id}`} className="hover:underline" onClick={(e) => e.stopPropagation()}>{getTenantFullName(tenant)}</Link> : "—"}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {prop ? <Link to={`/properties/${prop.id}`} className="hover:underline" onClick={(e) => e.stopPropagation()}>{prop.name}</Link> : "—"}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5 md:flex-nowrap md:justify-start">
                         {unit ? <Link to={`/units/${unit.id}`} className="hover:underline" onClick={(e) => e.stopPropagation()}>{unit.unitCode}</Link> : "—"}
-                        {ancillaryCount > 0 && (
+                        {mobile ? ancillaryUnits.map(({ unit: u }) => (
+                          <Link key={u.id} to={`/units/${u.id}`} className="underline underline-offset-2">{u.unitCode}</Link>
+                        )) : ancillaryCount > 0 && (
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <span
-                                className="rounded-sm bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground cursor-help"
+                                className="cursor-help rounded-sm bg-muted px-1.5 py-0.5 text-xs uppercase text-muted-foreground"
                               >
                                 +{ancillaryCount}
                               </span>
@@ -617,18 +662,32 @@ export default function Leases() {
                         : `${l.rentFormula} ${t("units.advancePeriodMonths").toLowerCase().replace(/\s*\(.*\)/, "")}`}
                     </TableCell>
                     <TableCell>
-                      <StatusBadge status={getLeaseStatus(l)} />
+                      <StatusBadge status={leaseStatus(l)} />
                     </TableCell>
                     <TableCell>
                       {guarantee ? (
                         (() => {
+                          if (mobile) return <GuaranteeStatusBadge status={guarantee.status} />;
                           const d = GUARANTEE_DISPLAY[guarantee.status];
                           const Icon = d.icon;
+                          const label = t(d.labelKey);
                           return (
-                            <div className={`flex items-center gap-1.5 text-xs ${d.className}`}>
-                              <Icon className="h-3.5 w-3.5" />
-                              <span>{t(d.labelKey)}</span>
-                            </div>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span
+                                  aria-label={label}
+                                  className={cn(
+                                    "inline-flex h-8 w-8 cursor-help items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    d.className,
+                                  )}
+                                  role="img"
+                                  tabIndex={0}
+                                >
+                                  <Icon className="h-4 w-4" aria-hidden="true" />
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">{label}</TooltipContent>
+                            </Tooltip>
                           );
                         })()
                       ) : (
@@ -637,89 +696,112 @@ export default function Leases() {
                     </TableCell>
                     <TableCell className="text-muted-foreground">{formatDate(l.startDate, prop?.locale)}</TableCell>
                     <TableCell className="text-muted-foreground">{formatDate(l.endDate, prop?.locale)}</TableCell>
-                    <TableCell className="text-right font-medium text-foreground">{prop ? formatCurrency(l.monthlyRent + l.monthlyCharges, prop.currencyCode, prop.locale) : l.monthlyRent + l.monthlyCharges}</TableCell>
+                    <TableCell className="text-right font-medium text-foreground">{monthlyTotal === null ? t("advanceCycle.unknown") : prop ? formatCurrency(monthlyTotal, prop.currencyCode, prop.locale) : monthlyTotal}</TableCell>
                     <TableCell>
                       {(() => {
                         const s = getLeaseReceivablesSummary(l.id);
                         if (s.state === "none") {
                           return <span className="text-xs text-muted-foreground">—</span>;
                         }
-                        const cur = s.currencyCode ?? prop?.currencyCode ?? "EUR";
-                        const locale = prop?.locale;
+                        if (mobile) {
+                          const amount = s.state === "overdue" ? s.overdue : s.outstanding;
+                          return (
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <StatusBadge status={s.state === "partial" ? "partially-paid" : s.state === "open" ? "due" : s.state} />
+                              {s.state !== "paid" && <span className="font-medium">{formatMoneyGroups(amount)}</span>}
+                            </div>
+                          );
+                        }
                         if (s.state === "paid") {
+                          const label = t("payments.paid");
                           return (
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <div className="flex items-center gap-1.5 text-xs text-success cursor-help">
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                  <span>{t("payments.paid")}</span>
-                                </div>
+                                <span
+                                  aria-label={label}
+                                  className="inline-flex h-8 w-8 cursor-help items-center justify-center rounded-md text-success hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                                  role="img"
+                                  tabIndex={0}
+                                >
+                                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                                </span>
                               </TooltipTrigger>
-                              <TooltipContent side="top">
-                                <span>{formatCurrency(s.outstanding, cur, locale)}</span>
-                              </TooltipContent>
+                              <TooltipContent side="top">{label}</TooltipContent>
                             </Tooltip>
                           );
                         }
                         if (s.state === "overdue") {
+                          const label = t("payments.overdue");
                           return (
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <div className="flex items-center gap-1.5 text-xs text-destructive cursor-help">
-                                  <AlertTriangle className="h-3.5 w-3.5" />
-                                  <span>{t("payments.overdue")}</span>
-                                </div>
+                                <span
+                                  aria-label={label}
+                                  className="inline-flex h-8 w-8 cursor-help items-center justify-center rounded-md text-destructive hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                                  role="img"
+                                  tabIndex={0}
+                                >
+                                  <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                                </span>
                               </TooltipTrigger>
                               <TooltipContent side="top">
-                                <span>{formatCurrency(s.overdue, cur, locale)}</span>
+                                {label} · {formatMoneyGroups(s.overdue)}
                               </TooltipContent>
                             </Tooltip>
                           );
                         }
                         if (s.state === "partial") {
+                          const label = t("payments.partiallyPaid");
                           return (
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <div className="flex items-center gap-1.5 text-xs text-warning cursor-help">
-                                  <Clock className="h-3.5 w-3.5" />
-                                  <span>{t("payments.partiallyPaid")}</span>
-                                </div>
+                                <span
+                                  aria-label={label}
+                                  className="inline-flex h-8 w-8 cursor-help items-center justify-center rounded-md text-warning hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                                  role="img"
+                                  tabIndex={0}
+                                >
+                                  <Clock className="h-4 w-4" aria-hidden="true" />
+                                </span>
                               </TooltipTrigger>
                               <TooltipContent side="top">
-                                <span>{formatCurrency(s.outstanding, cur, locale)}</span>
+                                {label} · {formatMoneyGroups(s.outstanding)}
                               </TooltipContent>
                             </Tooltip>
                           );
                         }
+                        const label = t("payments.due");
                         return (
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <div className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-help">
-                                <Clock className="h-3.5 w-3.5" />
-                                <span>{t("payments.due")}</span>
-                              </div>
+                              <span
+                                aria-label={label}
+                                className="inline-flex h-8 w-8 cursor-help items-center justify-center rounded-md text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                                role="img"
+                                tabIndex={0}
+                              >
+                                <Clock className="h-4 w-4" aria-hidden="true" />
+                              </span>
                             </TooltipTrigger>
                             <TooltipContent side="top">
-                              <span>{formatCurrency(s.outstanding, cur, locale)}</span>
+                              {label} · {formatMoneyGroups(s.outstanding)}
                             </TooltipContent>
                           </Tooltip>
                         );
                       })()}
                     </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex justify-end gap-1">
-                        {l.lifecycleStage === "draft" && (
-                          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={(e) => { e.stopPropagation(); openEdit(l); }}>
-                            <Pencil className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
-                      </div>
-                    </TableCell>
+                    {canWrite && <TableCell className="text-right">
+                      {l.lifecycleStage === "draft" && (
+                        <Button variant="ghost" size="icon" aria-label={t("leases.edit")} title={t("leases.edit")} onClick={(e) => { e.stopPropagation(); openEdit(l); }}>
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </TableCell>}
                   </TableRow>
                 );
               })}
             </TableBody>
-          </Table>
+          </RecordTable>
           <TablePagination page={leasePage} pageSize={leasePageSize} total={leaseTotal} totalPages={leaseTotalPages} from={leaseFrom} to={leaseTo} onPageChange={setLeasePage} onPageSizeChange={setLeasePageSize} />
         </Card>
       )}
@@ -727,7 +809,7 @@ export default function Leases() {
       {editingLease && (
         <LeaseEditDialog
           lease={editingLease}
-          open={sheetOpen}
+          open={canWrite && sheetOpen}
           onOpenChange={(open) => {
             setSheetOpen(open);
             if (!open) setEditingLease(null);
@@ -736,13 +818,13 @@ export default function Leases() {
       )}
 
       {!editingLease && (
-      <LeaseAddDialog open={sheetOpen} onOpenChange={setSheetOpen} />
+      <LeaseAddDialog open={canWrite && sheetOpen} onOpenChange={setSheetOpen} onCreated={(lease) => navigate(`/leases/${lease.id}`)} />
       )}
 
       {/* Override Confirm Dialog */}
       {pendingOverrideValidation && (
         <OverrideConfirmDialog
-          open={overrideDialogOpen}
+          open={canWrite && overrideDialogOpen}
           onOpenChange={(v) => { setOverrideDialogOpen(v); if (!v) setPendingOverrideValidation(null); }}
           validation={pendingOverrideValidation}
           actionLabel="Override and Save"
